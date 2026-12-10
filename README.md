@@ -1,11 +1,15 @@
-# Llama &emsp; [![GoDoc][GoDoc Badge]][GoDoc URL] [![Coverage][Coverage Badge]][Coverage URL] [![Go Version][Go Version Badge]][Go Version URL]
+# Llama &emsp; [![GoDoc][GoDoc Badge]][GoDoc URL] [![Coverage][Coverage Badge]][Coverage URL] [![CI][CI Badge]][CI URL] [![Go Version][Go Version Badge]][Go Version URL] [![MIT licensed][License Badge]][License URL]
 
 [GoDoc Badge]: https://pkg.go.dev/badge/github.com/GopherML/llama
 [GoDoc URL]: https://pkg.go.dev/github.com/GopherML/llama
 [Coverage Badge]: https://codecov.io/gh/GopherML/llama/branch/main/graph/badge.svg
 [Coverage URL]: https://codecov.io/gh/GopherML/llama
+[CI Badge]: https://github.com/GopherML/llama/actions/workflows/ci.yml/badge.svg
+[CI URL]: https://github.com/GopherML/llama/actions/workflows/ci.yml
 [Go Version Badge]: https://img.shields.io/badge/Go-1.27.3+-00ADD8?logo=go&logoColor=white
 [Go Version URL]: go.mod
+[License Badge]: https://img.shields.io/badge/license-MIT-blue.svg
+[License URL]: LICENSE
 
 GopherML's Go-native Llama LLM inference runtime built on [`GopherML/neuralnetwork`](https://github.com/GopherML/neuralnetwork).
 
@@ -479,7 +483,7 @@ In separate CPU profiles, self time in the right-transposed product and its thre
 | [`GopherML/llama`](https://github.com/GopherML/llama) | Llama LLM inference runtime for Go (CPU NEON & resident Metal GPU) |
 | [`GopherML/bag`](https://github.com/GopherML/bag) | Bag-of-Words NLP classifier and CLI |
 
-## Development
+## Development & License
 
 Standard verification commands:
 
@@ -490,3 +494,5 @@ CGO_ENABLED=1 GOWORK=off METAL_DEVICE_WRAPPER_TYPE=1 go test -tags=metal ./...
 go test -race ./...
 go vet ./...
 ```
+
+Licensed under the [MIT License](LICENSE).
