@@ -1,15 +1,121 @@
 # llama
 
-A tiny Llama-style decoder built on
-[`neuralnetwork v0.13.3`](https://github.com/GopherML/neuralnetwork/tree/v0.13.3).
-This is the numerical baseline for a Go inference runtime. It evaluates a
-complete token prefix with batch size one and returns logits for every position.
+GopherML's Go-native Llama LLM inference runtime built on [`GopherML/neuralnetwork`](https://github.com/GopherML/neuralnetwork).
 
-The decoder composes the tensor package's Gather, Gemm/MatMul, broadcast
-arithmetic, reductions, Sigmoid, reshape/transpose, and axis Softmax. It supports
-RMSNorm, adjacent-pair RoPE with optional Llama 3 scaling, causal MHA/GQA/MQA,
-residual blocks, and SwiGLU. Dimensions, FFN width, epsilon, RoPE base, context
-limit, and tied output weights are explicit configuration.
+[![Go Reference](https://pkg.go.dev/badge/github.com/GopherML/llama.svg)](https://pkg.go.dev/github.com/GopherML/llama)
+[![Go Version](https://img.shields.io/badge/Go-1.27.3+-00ADD8?logo=go&logoColor=white)](go.mod)
+
+`llama` evaluates batch-one Llama transformer decoders with both a full-prefix numerical baseline (`Forward`) and bounded KV-cached incremental decoding (`Session`). It supports Hugging Face safetensors checkpoints (such as Llama 3.2 1B) as well as legacy FP32 checkpoints (such as TinyStories 260K).
+
+## Highlights
+
+- **Pure-Go Llama decoder on `GopherML/neuralnetwork v0.21.0`**: Composes `Gather`, `Gemm`/`MatMul`, broadcast arithmetic, reductions, `Sigmoid`, reshape/transpose, and axis `Softmax` into an immutable, concurrency-safe decoder.
+- **Complete Llama architecture**: Supports RMSNorm, adjacent-pair RoPE with optional Llama 3 scaling, causal MHA/GQA/MQA, residual blocks, SwiGLU, and tied or untied output projections.
+- **Portable CPU, ARM64 NEON, and Metal GPU backends**: Run with zero cgo (`-tags=purego`), default ARM64 NEON SIMD projections, or opt-in Apple Silicon Metal execution (`-tags=metal`).
+- **Resident Metal inference & reduced precision**: Execute end-to-end from embedding lookup to classifier logits in one device command per step with `float32`, `float16`, `bfloat16`, `q8_0`, `q4_0`, or `q4_1` weights and `float32`/`float16` KV caches.
+- **Pinned numerical parity**: Verified against an independent Python scalar oracle across synthetic MHA/GQA/MQA fixtures and pinned Llama 3.2 1B / TinyStories 260K checkpoints.
+
+## Install
+
+Requires Go 1.27.3 or later.
+
+```sh
+go get github.com/GopherML/llama
+```
+
+Build modes:
+
+```sh
+# Default CPU build (uses ARM64 NEON SIMD on darwin/arm64 / linux/arm64)
+go build ./...
+
+# Portable pure-Go build (no cgo)
+CGO_ENABLED=0 go build -tags=purego ./...
+
+# Apple Silicon Metal GPU build (macOS darwin/arm64 with cgo)
+CGO_ENABLED=1 GOWORK=off go build -tags=metal ./...
+```
+
+## Quickstart
+
+### CLI
+
+Run the synthetic FP32 reference decoder immediately with no external model download:
+
+```sh
+go run ./cmd/tiny
+```
+
+Or generate text from a local Hugging Face Llama 3.2 1B directory:
+
+```sh
+go run ./cmd/generate \
+  -hf-model-dir "$model_dir" -context 512 \
+  -prompt 'The capital of France is' -max-new-tokens 8
+```
+
+### Go Decoder API
+
+```go
+package main
+
+import (
+	"context"
+	"fmt"
+	"log"
+
+	"github.com/GopherML/llama"
+	"github.com/GopherML/neuralnetwork/gpu"
+)
+
+func main() {
+	// Load a Hugging Face checkpoint on CPU with llama.LoadHFModel,
+	// or opt into resident Metal execution with reduced precision:
+	decoder, genCfg, err := llama.LoadHFModelMetalAttentionWithOptions(
+		context.Background(),
+		"/path/to/Llama-3.2-1B",
+		512,
+		llama.MetalOptions{
+			WeightDType:  gpu.BFloat16,
+			KVCacheDType: gpu.Float16,
+		},
+	)
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer decoder.Close()
+
+	prompt := []int64{genCfg.BOSID, 791, 6864, 315, 9822, 374} // "The capital of France is"
+	tokens, err := decoder.GenerateGreedyCached(prompt, 8, genCfg.StopIDs...)
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println(tokens)
+}
+```
+
+## Architecture & Backend Matrix
+
+| Backend | Build Mode | Target | Precision / Capabilities |
+| :--- | :--- | :--- | :--- |
+| **Portable purego** | `CGO_ENABLED=0` with `-tags=purego` | Cross-platform CPU | FP32 full-prefix (`Forward`) and KV-cached (`Session`) inference |
+| **CPU NEON (ARM64)** | Default (`go build`) | ARM64 CPU (`darwin/arm64`, `linux/arm64`) | FP32 baseline with ARM64 NEON SIMD projections and parallel causal attention |
+| **Metal GPU (Apple Silicon)** | `CGO_ENABLED=1 GOWORK=off -tags=metal` | Apple Silicon macOS (`darwin/arm64`) | Opt-in FFN-only (`-ffn-backend metal`) or resident end-to-end (`-attention-backend metal`) with `float32`, `float16`, `bfloat16`, `q8_0`, `q4_0`, `q4_1` weights and `float32`/`float16` KV cache |
+
+## Apple Silicon Benchmarks
+
+Headline paired fresh-process measurements on **Llama 3.2 1B** (Apple M3, 24 GiB unified memory, `neuralnetwork v0.13.3` baseline in this README; see [`GPU_BASELINE.md`](GPU_BASELINE.md) for subsequent `v0.17.0` coalesced-command and `q4_1` measurements and [`GPU_PERFORMANCE_REPORT.md`](GPU_PERFORMANCE_REPORT.md) for historical LL-04 FP32 profiling):
+
+| Mode | Device Weights | Sustained Decode | 27–29 Prefill | Shared 2-Lane | Greedy (33 steps) |
+| :--- | ---: | ---: | ---: | ---: | :---: |
+| **CPU NEON FP32 (default)** | — (4.60 GiB host) | 15.0 tok/s (`66.7 ms`) | 386–457 ms | 17.9 tok/s | 33/33 |
+| **Metal FP32** | 4.60 GiB | 15.0 tok/s (`66.6 ms`) | 271–291 ms (−30–35%) | 17.4 tok/s | 33/33 |
+| **Metal BF16 (native)** | **2.30 GiB (−50%)** | **34.1 tok/s (2.3×)** | **108–115 ms (−72–75%)** | **33.7 tok/s (+90%)** | **33/33** |
+| **Metal BF16 + FP16 KV** | **2.30 GiB** (KV −50%) | **33.8 tok/s (2.3×)** | **109–116 ms (−72–73%)** | **35.0 tok/s (+96%)** | **33/33** |
+| **Metal Q8_0** | **1.22 GiB (−73%)** | **59.7 tok/s (4.0×)** | **124–132 ms (−68–69%)** | **64.5 tok/s (+261%)** | **33/33** |
+| **Metal Q4_0** | **0.65 GiB (−86%)** | **104.9 tok/s (7.0×)** | **137–147 ms (−65–68%)** | **118.0 tok/s (+569%)** | 2/33 (diverges at tok 3) |
+
+---
 
 ## Generate text with Llama 3.2 1B
 
@@ -95,7 +201,7 @@ host storage. The layer crossings and model uploads contribute to latency.
 Add `-attention-backend metal` to the Metal FFN command for resident GPU
 inference. Each step uses one device command from embedding lookup through
 the transformer blocks and final classifier. Opt into reduced-precision
-weights (`float32`, `float16`, `bfloat16`, `q8_0`, `q4_0`) and optional
+weights (`float32`, `float16`, `bfloat16`, `q8_0`, `q4_0`, `q4_1`) and optional
 `float16` KV cache storage with `-metal-weight-dtype` and `-metal-kv-dtype`:
 
 ```sh
@@ -123,7 +229,8 @@ session and downloads one final logit row per step. The host checks the row
 for finite values before the session publishes its new history. Greedy
 selection and stop tokens use the same policy as the CPU decoder. Two
 device slots per layer preserve the prior history on failure and require a
-device-side prefix copy at each append.
+device-side prefix copy at each append. (Updated `v0.17.0` runs use an `O(1)`
+in-place KV cache slot; see [the multi-precision GPU baseline](GPU_BASELINE.md).)
 
 In Go, use `LoadHFModelMetalAttention` (FP32) or
 `LoadHFModelMetalAttentionWithOptions` with `MetalOptions{WeightDType,
@@ -132,27 +239,14 @@ KVCacheDType}`. Call `Session.Close` when a cached session is finished, and
 returns every logit row for diagnostics. `ForwardWithTrace` requires attention
 probabilities and is available through the CPU and FFN-only modes. The Metal
 loader uploads tied embedding and classifier weights once into a shared
-allocation (including `Q8_0`/`Q4_0` via `Scope.GatherRows` dequantization).
+allocation (including `Q8_0`/`Q4_0`/`Q4_1` via `Scope.GatherRows` dequantization).
 
-**Experimental status and precision tradeoffs (Apple M3, `neuralnetwork v0.13.3`):**
 CPU remains the default and authoritative baseline; Metal is explicitly opt-in.
-With `v0.13.3`'s parallel SIMD `CausalAttention` (`3.68 → 0.13 ms`) and
-quantized tied embedding/classifier (`Q8_0`/`Q4_0`), paired alternating
-fresh-process benchmarks on Llama 3.2 1B show:
-
-| Mode | Device Weights | Sustained Decode | 27–29 Prefill | Shared 2-Lane | Greedy (33 steps) |
-| --- | ---: | ---: | ---: | ---: | :---: |
-| CPU NEON FP32 (default) | — (4.60 GiB host) | 15.0 tok/s (`66.7 ms`) | 386–457 ms | 17.9 tok/s | 33/33 |
-| Metal FP32 | 4.60 GiB | 15.0 tok/s (`66.6 ms`) | 271–291 ms (−30–35%) | 17.4 tok/s | 33/33 |
-| Metal BF16 (native) | **2.30 GiB (−50%)** | **34.1 tok/s (2.3×)** | **108–115 ms (−72–75%)** | **33.7 tok/s (+90%)** | **33/33** |
-| Metal BF16 + FP16 KV | **2.30 GiB** (KV −50%) | **33.8 tok/s (2.3×)** | **109–116 ms (−72–73%)** | **35.0 tok/s (+96%)** | **33/33** |
-| Metal Q8_0 | **1.22 GiB (−73%)** | **59.7 tok/s (4.0×)** | 124–132 ms (−68–69%) | **64.5 tok/s (+261%)** | **33/33** |
-| Metal Q4_0 | **0.65 GiB (−86%)** | **104.9 tok/s (7.0×)** | 137–147 ms (−65–68%) | **118.0 tok/s (+569%)** | 2/33 (diverges at tok 3) |
-
 Requesting Metal on non-Darwin, `CGO_ENABLED=0`, `purego`, or
 Metal-unavailable hosts returns an explicit availability error rather than
-silently falling back to CPU. See the [multi-precision GPU baseline](GPU_BASELINE.md)
-and the [historical LL-04 FP32 report](GPU_PERFORMANCE_REPORT.md) for full
+silently falling back to CPU. See [Apple Silicon Benchmarks](#apple-silicon-benchmarks),
+the [multi-precision GPU baseline](GPU_BASELINE.md), and the
+[historical LL-04 FP32 report](GPU_PERFORMANCE_REPORT.md) for full
 reproducibility data, memory accounting, stage attribution, and tolerances.
 
 ### Ask questions in the terminal
@@ -196,8 +290,6 @@ Sustained and concurrent decode improved in all seven pairs. Cached generation
 improved in all 12. TTFT varied across runs, and the 27-, 28-, and 29-token
 prefill guards stayed within the 5% threshold at the paired median. The pinned
 logit, continuation, and CLI output checks passed.
-
-[Pass 8 results, profiles, and reproduction](OPTIMIZATION_PASS_8.md)
 
 #### Optimization Pass 7 (Go 1.27.3)
 
@@ -301,7 +393,6 @@ parity, and byte-identical CLI output.
 The `neuralnetwork` CPU kernel tiles four output columns for three-input-row
 FP32 projections. On the pinned workload, median time to first token fell
 from 1.870 to 0.693 s, and cached generation fell from 4.917 to 3.025 s/op.
-[Paired measurements, validation, and Pass 4 candidates](OPTIMIZATION_PASS_3.md)
 
 #### Optimization Pass 2 (Go 1.27.3)
 
@@ -456,11 +547,13 @@ synthetic fixture in the same JSON schema.
 ## Decoder API
 
 ```go
-decoder, err := llama.NewDecoder(config, weights)
-if err != nil {
-    return err
+func evalPrefix(config llama.Config, weights llama.Weights) (*tensor.Tensor, error) {
+	decoder, err := llama.NewDecoder(config, weights)
+	if err != nil {
+		return nil, err
+	}
+	return decoder.Forward([]int64{1, 4, 2})
 }
-logits, err := decoder.Forward([]int64{1, 4, 2})
 ```
 
 `Weights` contains row-major FP32 slices with matrices shaped `[output,input]`.
@@ -503,14 +596,6 @@ drains before the canceled call returns.
 
 ## Numerical checks
 
-```sh
-go test ./...
-CGO_ENABLED=0 go test ./...
-CGO_ENABLED=0 go test -tags=purego ./...
-go test -race ./...
-go vet ./...
-```
-
 Three frozen synthetic models cover MHA, GQA, MQA, head widths 2/4/6, irregular
 FFN widths, one/two layers, tied/untied output weights, and single/multiple token
 prefixes. Tests compare every traced intermediate and logits against an
@@ -533,5 +618,23 @@ Configuration checks that tensor and cache sizes fit their integer indices.
 Chunked prefill with offsets, sharded checkpoints, additional tokenizer formats,
 stochastic sampling, and reduced precision remain future work. Compatibility is
 verified for the pinned TinyStories 260K and Llama 3.2 1B checkpoints and
-tokenizers.
-The detailed remaining library work is tracked in [NEEDS.md](NEEDS.md).
+tokenizers. The detailed remaining library work is tracked in [NEEDS.md](NEEDS.md).
+
+## GopherML Ecosystem
+
+| Repository | Role |
+| :--- | :--- |
+| [`GopherML/neuralnetwork`](https://github.com/GopherML/neuralnetwork) | Core pure-Go compute, tensor, NEON CPU, and Apple Silicon Metal GPU engine |
+| [`GopherML/onnx`](https://github.com/GopherML/onnx) | Go-native ONNX inference runtime and graph compiler |
+| [`GopherML/llama`](https://github.com/GopherML/llama) | Llama LLM inference runtime for Go (CPU NEON & resident Metal GPU) |
+| [`GopherML/bag`](https://github.com/GopherML/bag) | Bag-of-Words NLP classifier and CLI |
+
+## Development
+
+```sh
+go test ./...
+CGO_ENABLED=0 go test -tags=purego ./...
+CGO_ENABLED=1 GOWORK=off METAL_DEVICE_WRAPPER_TYPE=1 go test -tags=metal ./...
+go test -race ./...
+go vet ./...
+```
