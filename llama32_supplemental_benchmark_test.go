@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/itsmontoya/llama/internal/tokenizer"
+	"github.com/GopherML/llama/internal/tokenizer"
 )
 
 const llama32ShortPrompt = "The capital of France is"

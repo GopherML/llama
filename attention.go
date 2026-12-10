@@ -3,7 +3,7 @@ package llama
 import (
 	"math"
 
-	"github.com/itsmontoya/neuralnetwork/tensor"
+	"github.com/GopherML/neuralnetwork/tensor"
 )
 
 func causalMask(tokens int64) (*tensor.Tensor, error) {

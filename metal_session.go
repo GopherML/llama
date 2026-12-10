@@ -5,8 +5,8 @@ import (
 	"fmt"
 	"sync"
 
-	"github.com/itsmontoya/neuralnetwork/gpu"
-	"github.com/itsmontoya/neuralnetwork/tensor"
+	"github.com/GopherML/neuralnetwork/gpu"
+	"github.com/GopherML/neuralnetwork/tensor"
 )
 
 func (m *metalModel) newSession(config Config, capacity int64) (out *metalSession, err error) {

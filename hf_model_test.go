@@ -11,7 +11,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/itsmontoya/llama/internal/safetensors"
+	"github.com/GopherML/llama/internal/safetensors"
 )
 
 type hfFixtureTensor struct {

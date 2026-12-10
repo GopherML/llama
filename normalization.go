@@ -1,6 +1,6 @@
 package llama
 
-import "github.com/itsmontoya/neuralnetwork/tensor"
+import "github.com/GopherML/neuralnetwork/tensor"
 
 func rmsNorm(input, weight *tensor.Tensor, epsilon float32) (*tensor.Tensor, error) {
 	squared, err := elementwise(input, input, tensor.MulInto)

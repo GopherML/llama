@@ -7,8 +7,8 @@ import (
 	"slices"
 	"testing"
 
-	"github.com/itsmontoya/llama/internal/tokenizer"
-	"github.com/itsmontoya/neuralnetwork/gpu"
+	"github.com/GopherML/llama/internal/tokenizer"
+	"github.com/GopherML/neuralnetwork/gpu"
 )
 
 func TestLlama32MetalAttention(t *testing.T) {

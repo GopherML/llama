@@ -6,7 +6,7 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/itsmontoya/neuralnetwork/gpu"
+	"github.com/GopherML/neuralnetwork/gpu"
 )
 
 func requireMetalGenerationDevice(t *testing.T) {

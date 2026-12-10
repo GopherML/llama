@@ -1,6 +1,6 @@
 package llama
 
-import "github.com/itsmontoya/neuralnetwork/tensor"
+import "github.com/GopherML/neuralnetwork/tensor"
 
 // All helpers allocate disjoint outputs and preserve tensor's ownership rules.
 func elementwise(left, right *tensor.Tensor, operation func(*tensor.Tensor, *tensor.Tensor, *tensor.Tensor) error) (*tensor.Tensor, error) {

@@ -13,8 +13,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/itsmontoya/llama/internal/tokenizer"
-	"github.com/itsmontoya/neuralnetwork/gpu"
+	"github.com/GopherML/llama/internal/tokenizer"
+	"github.com/GopherML/neuralnetwork/gpu"
 )
 
 func TestGenerateArgumentErrors(t *testing.T) {

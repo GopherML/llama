@@ -1,7 +1,7 @@
 # llama
 
 A tiny Llama-style decoder built on
-[`neuralnetwork v0.13.3`](https://github.com/itsmontoya/neuralnetwork/tree/v0.13.3).
+[`neuralnetwork v0.13.3`](https://github.com/GopherML/neuralnetwork/tree/v0.13.3).
 This is the numerical baseline for a Go inference runtime. It evaluates a
 complete token prefix with batch size one and returns logits for every position.
 
@@ -222,7 +222,7 @@ tile. Primary and sustained decode effects were inconclusive across 12
 and seven pairs. The 27-token and concurrent guards had paired median changes of
 −0.4% and +0.4%. All pinned continuation and supplemental
 logit checks matched.
-[Baseline, benchmark commands, and upstream handoff](https://github.com/itsmontoya/llama/blob/f01bb94917c6e5ecef55876b21ed2a724d351a0a/NEURALNETWORK_OPTIMIZATION_HANDOFF.md#llama-validation)
+[Baseline, benchmark commands, and upstream handoff](https://github.com/GopherML/llama/blob/f01bb94917c6e5ecef55876b21ed2a724d351a0a/NEURALNETWORK_OPTIMIZATION_HANDOFF.md#llama-validation)
 
 #### Optimization Pass 6 (Go 1.27.3)
 
@@ -254,7 +254,7 @@ run. Across six profiled primary prefills, those kernels sampled 2.12 s
 of CPU before and 1.47 s after. In the release's 29-token profile, complete
 three-row groups accounted for 45.6% of prefill CPU and the two scalar
 remainder rows accounted for 37.3%.
-[Benchmark reproduction and initial baseline](https://github.com/itsmontoya/llama/blob/422bfa41277d9135c5badcd803320de8f43585fe/NEURALNETWORK_OPTIMIZATION_HANDOFF.md#llama-validation)
+[Benchmark reproduction and initial baseline](https://github.com/GopherML/llama/blob/422bfa41277d9135c5badcd803320de8f43585fe/NEURALNETWORK_OPTIMIZATION_HANDOFF.md#llama-validation)
 
 #### Optimization Pass 5 (Go 1.27.3)
 
@@ -294,7 +294,7 @@ Whole-process CPU samples rose from 21.38 s to 24.36 s across six primary
 generations. The release attributed 5.71 s to scheduler stacks. Default and
 purego fixtures matched, including the Transformers checks, cached/full-prefix
 parity, and byte-identical CLI output.
-[Benchmark reproduction](https://github.com/itsmontoya/llama/blob/c49966b8b45509d5d0882372531addac0c72a28c/NEURALNETWORK_OPTIMIZATION_HANDOFF.md#llama-validation)
+[Benchmark reproduction](https://github.com/GopherML/llama/blob/c49966b8b45509d5d0882372531addac0c72a28c/NEURALNETWORK_OPTIMIZATION_HANDOFF.md#llama-validation)
 
 #### Optimization Pass 3 (Go 1.27.3)
 
@@ -328,7 +328,7 @@ fresh process and zero inference warm-ups. Peak RSS came from macOS `wait4`.
 Cached generation ranged from 9.703–10.532 s with v0.10.11 and
 4.050–4.187 s with v0.10.12. In separate profiles, sampled CPU self time
 in the single-row product fell from 5.51 s to 1.74 s.
-[Pass 2 reproduction and profile findings](https://github.com/itsmontoya/llama/blob/aea6cf43c2e2e25592824693259fded2cac11a2e/NEURALNETWORK_OPTIMIZATION_HANDOFF.md)
+[Pass 2 reproduction and profile findings](https://github.com/GopherML/llama/blob/aea6cf43c2e2e25592824693259fded2cac11a2e/NEURALNETWORK_OPTIMIZATION_HANDOFF.md)
 
 #### Optimization Pass 1 (Go 1.27.2)
 
@@ -394,7 +394,7 @@ respectively. The sample ranges for peak RSS were 5.74–6.37 GiB and
 In separate CPU profiles, self time in the right-transposed product and its
 three-row helper fell from 37.85 s to 7.18 s. The new kernel walks contiguous
 weight rows and reuses each weight load for three input rows during prefill.
-[Pass 1 baseline profile and handoff](https://github.com/itsmontoya/llama/blob/486be9000a14aeca45c9d8a58922983287ff7d8f/NEURALNETWORK_OPTIMIZATION_HANDOFF.md)
+[Pass 1 baseline profile and handoff](https://github.com/GopherML/llama/blob/486be9000a14aeca45c9d8a58922983287ff7d8f/NEURALNETWORK_OPTIMIZATION_HANDOFF.md)
 
 ## Generate text with TinyStories 260K
 

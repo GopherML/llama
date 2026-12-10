@@ -4,8 +4,8 @@ import (
 	"context"
 	"fmt"
 
-	"github.com/itsmontoya/neuralnetwork/gpu"
-	"github.com/itsmontoya/neuralnetwork/tensor"
+	"github.com/GopherML/neuralnetwork/gpu"
+	"github.com/GopherML/neuralnetwork/tensor"
 )
 
 // Weights supplies row-major FP32 weights. NewDecoder copies every slice.

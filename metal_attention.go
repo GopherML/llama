@@ -5,8 +5,8 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/itsmontoya/neuralnetwork/gpu"
-	"github.com/itsmontoya/neuralnetwork/tensor"
+	"github.com/GopherML/neuralnetwork/gpu"
+	"github.com/GopherML/neuralnetwork/tensor"
 )
 
 type metalAttentionWeights struct {

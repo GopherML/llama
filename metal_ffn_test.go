@@ -10,8 +10,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/itsmontoya/llama/internal/safetensors"
-	"github.com/itsmontoya/neuralnetwork/gpu"
+	"github.com/GopherML/llama/internal/safetensors"
+	"github.com/GopherML/neuralnetwork/gpu"
 )
 
 func loadTestMetalModel(t *testing.T, dir string, maxContext int64) (out *Decoder) {

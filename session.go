@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"math"
 
-	"github.com/itsmontoya/neuralnetwork/tensor"
+	"github.com/GopherML/neuralnetwork/tensor"
 )
 
 // Session holds bounded, batch-one FP32 history for a single prompt and its
