@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/itsmontoya/neuralnetwork/gpu"
+	"github.com/GopherML/neuralnetwork/gpu"
 )
 
 func TestAnswerQuestions(t *testing.T) {

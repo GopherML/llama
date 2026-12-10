@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"math"
 
-	"github.com/itsmontoya/neuralnetwork/tensor"
+	"github.com/GopherML/neuralnetwork/tensor"
 )
 
 // Config resolves every dimension and numeric setting used by the decoder.

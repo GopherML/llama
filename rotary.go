@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"math"
 
-	"github.com/itsmontoya/neuralnetwork/tensor"
+	"github.com/GopherML/neuralnetwork/tensor"
 )
 
 func rotaryInverseFrequencies(config Config) ([]float64, error) {

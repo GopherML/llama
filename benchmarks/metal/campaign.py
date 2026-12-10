@@ -13,7 +13,7 @@ import time
 
 CASES = ("short", "sustained", "27", "28", "29", "concurrent-prefill",
          "shared", "independent", "recovery")
-MODULE = "github.com/itsmontoya/neuralnetwork"
+MODULE = "github.com/GopherML/neuralnetwork"
 REVISION = "4e20de362430cd3b72f300e6b0f18e50e7166e08"
 MANIFEST = "3404dfda97c69cf3a9a3cf15dc4db7017cb049da07462c52f2e3004f6e12ab64"
 REFERENCE = "3a66ddc5cbdef45e397e47a6bd992676ab3d35234a8b389908f721b05466d361"
@@ -50,11 +50,11 @@ def verify_snapshot(model):
 
 def verify_module():
     selected = json.loads(output("go", "list", "-m", "-json", MODULE))
-    require(selected["Version"] == "v0.17.0" and not selected.get("Replace"), "LL-08 module pin mismatch")
-    release = json.loads(output("go", "mod", "download", "-json", f"{MODULE}@v0.17.0"))
-    require(release["Sum"] == "h1:N/Tnl5xq8/E2dIjL3Ui0nYDV+9WkQoKc/+hlGhYmx58=", "module checksum mismatch")
-    require(release["GoModSum"] == "h1:SafbkuDehVErsuJAL5FHFsLhKJbeh/OI3ItvbmwDafw=", "go.mod checksum mismatch")
-    require(release.get("Origin", {}).get("Hash") == "0567cf1157df78b38633d9cf7beb90c539204727",
+    require(selected["Version"] == "v0.21.0" and not selected.get("Replace"), "module pin mismatch")
+    release = json.loads(output("go", "mod", "download", "-json", f"{MODULE}@v0.21.0"))
+    require(release["Sum"] == "h1:omfQQI4iwBk6SYZcp6A3yS2nnHDxiLW4tVI2O6sKKDI=", "module checksum mismatch")
+    require(release["GoModSum"] == "h1:GdnwhXtQv62zk101UinbqsrMB43U+WHZoZNQL6PBbZQ=", "go.mod checksum mismatch")
+    require(release.get("Origin", {}).get("Hash") == "7d2aea5f2c95ded478a1ed0db2422252f15a3c2f",
             "module tag origin mismatch")
     return release
 

@@ -5,8 +5,8 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/itsmontoya/neuralnetwork/gpu"
-	"github.com/itsmontoya/neuralnetwork/tensor"
+	"github.com/GopherML/neuralnetwork/gpu"
+	"github.com/GopherML/neuralnetwork/tensor"
 )
 
 func (m *metalModel) begin(ctx context.Context, config Config, rows int64) (scratch *metalFFNScratch, err error) {

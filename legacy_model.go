@@ -8,7 +8,7 @@ import (
 	"math"
 	"os"
 
-	"github.com/itsmontoya/neuralnetwork/tensor"
+	"github.com/GopherML/neuralnetwork/tensor"
 )
 
 // LoadLegacyModel loads a little-endian llama2.c legacy v0 FP32 checkpoint.

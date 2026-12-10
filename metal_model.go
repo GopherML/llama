@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"sync"
 
-	"github.com/itsmontoya/neuralnetwork/gpu"
+	"github.com/GopherML/neuralnetwork/gpu"
 )
 
 // MetalOptions configures opt-in reduced-precision Metal storage.

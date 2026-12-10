@@ -11,9 +11,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/itsmontoya/llama/internal/safetensors"
-	"github.com/itsmontoya/neuralnetwork/gpu"
-	"github.com/itsmontoya/neuralnetwork/tensor"
+	"github.com/GopherML/llama/internal/safetensors"
+	"github.com/GopherML/neuralnetwork/gpu"
+	"github.com/GopherML/neuralnetwork/tensor"
 )
 
 func loadTestMetalAttention(t *testing.T, dir string, capacity int64) (out *Decoder) {

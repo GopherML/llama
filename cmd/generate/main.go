@@ -9,9 +9,9 @@ import (
 	"io"
 	"os"
 
-	"github.com/itsmontoya/llama"
-	"github.com/itsmontoya/llama/internal/tokenizer"
-	"github.com/itsmontoya/neuralnetwork/gpu"
+	"github.com/GopherML/llama"
+	"github.com/GopherML/llama/internal/tokenizer"
+	"github.com/GopherML/neuralnetwork/gpu"
 )
 
 func main() {

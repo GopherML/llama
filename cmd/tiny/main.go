@@ -10,7 +10,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/itsmontoya/llama"
+	"github.com/GopherML/llama"
 )
 
 func main() {
