@@ -11,6 +11,8 @@
 [License Badge]: https://img.shields.io/badge/license-MIT-blue.svg
 [License URL]: LICENSE
 
+![Llama billboard](billboard.webp)
+
 GopherML's Go-native Llama LLM inference runtime built on [`GopherML/neuralnetwork`](https://github.com/GopherML/neuralnetwork).
 
 ## Highlights
