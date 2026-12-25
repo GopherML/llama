@@ -60,37 +60,61 @@ func closeMetalCaches(caches []*gpu.KVCache) {
 
 // metalSession serializes steps, position reads, resets and cleanup. It is
 // shared by any copies of the Session handle. A nil cache slice means closed.
+// decodeScratch (rows=1, logitRows=1) is cached separately from prefillScratch
+// (rows>1, logitRows=1) so prompt-to-decode and multi-turn reset transitions
+// avoid tearing down and reallocating Metal scratch buffers.
 type metalSession struct {
 	mu               sync.Mutex
 	position         int64
 	caches           []*gpu.KVCache
-	scratch          *metalAttentionScratch
-	scratchRows      int64
-	scratchLogitRows int64
+	decodeScratch    *metalAttentionScratch
+	prefillScratch   *metalAttentionScratch
+	prefillRows      int64
+	prefillLogitRows int64
+	updates          []*gpu.KVAppend
 }
 
 func (s *metalSession) acquireScratch(device *gpu.Device, config Config, rows, logitRows int64) (*metalAttentionScratch, error) {
-	if s.scratch != nil && s.scratchRows == rows && s.scratchLogitRows == logitRows {
-		return s.scratch, nil
+	if rows == 1 && logitRows == 1 {
+		if s.decodeScratch != nil {
+			return s.decodeScratch, nil
+		}
+		scratch, err := newMetalAttentionScratch(device, config, 1, 1)
+		if err != nil {
+			return nil, err
+		}
+		s.decodeScratch = scratch
+		return s.decodeScratch, nil
 	}
-	s.closeScratch()
+	if s.prefillScratch != nil && s.prefillRows == rows && s.prefillLogitRows == logitRows {
+		return s.prefillScratch, nil
+	}
+	s.closePrefillScratch()
 	scratch, err := newMetalAttentionScratch(device, config, rows, logitRows)
 	if err != nil {
 		return nil, err
 	}
-	s.scratch = scratch
-	s.scratchRows = rows
-	s.scratchLogitRows = logitRows
-	return s.scratch, nil
+	s.prefillScratch = scratch
+	s.prefillRows = rows
+	s.prefillLogitRows = logitRows
+	return s.prefillScratch, nil
+}
+
+func (s *metalSession) closePrefillScratch() {
+	if s.prefillScratch != nil {
+		s.prefillScratch.close()
+		s.prefillScratch = nil
+	}
+	s.prefillRows = 0
+	s.prefillLogitRows = 0
 }
 
 func (s *metalSession) closeScratch() {
-	if s.scratch != nil {
-		s.scratch.close()
-		s.scratch = nil
+	if s.decodeScratch != nil {
+		s.decodeScratch.close()
+		s.decodeScratch = nil
 	}
-	s.scratchRows = 0
-	s.scratchLogitRows = 0
+	s.closePrefillScratch()
 }
 
 func (s *metalSession) close() {
@@ -142,8 +166,17 @@ func (s *Session) runMetalStep(ctx context.Context, tokens []int64, prefill bool
 	if scratch, err = state.acquireScratch(d.metal.device, d.config, rows, 1); err != nil {
 		return nil, fmt.Errorf("llama: allocate Metal attention scratch: %w", err)
 	}
-	var updates = make([]*gpu.KVAppend, len(state.caches))
-	defer discardMetalAppends(updates)
+	if cap(state.updates) < len(state.caches) {
+		state.updates = make([]*gpu.KVAppend, len(state.caches))
+	} else {
+		state.updates = state.updates[:len(state.caches)]
+		clear(state.updates)
+	}
+	var updates = state.updates
+	defer func() {
+		discardMetalAppends(updates)
+		clear(updates)
+	}()
 	if out, err = d.metalLogits(ctx, tokens, state.position, state.caches, updates, scratch, true); err != nil {
 		state.closeScratch()
 		return nil, err
