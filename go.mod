@@ -2,7 +2,7 @@ module github.com/GopherML/llama
 
 go 1.27.3
 
-require github.com/GopherML/neuralnetwork v0.29.0
+require github.com/GopherML/neuralnetwork v0.30.0
 
 require (
 	github.com/tphakala/simd v1.3.0 // indirect
