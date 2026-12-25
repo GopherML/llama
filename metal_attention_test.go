@@ -364,38 +364,49 @@ func TestMetalSessionScratchReuse(t *testing.T) {
 		t.Fatal(err)
 	}
 	compareCachedRow(t, cpu, prefix, row)
-	if session.metal.scratch == nil || session.metal.scratchRows != 3 || session.metal.scratchLogitRows != 1 {
-		t.Fatalf("after prefill: scratch=%v rows=%d logitRows=%d", session.metal.scratch, session.metal.scratchRows, session.metal.scratchLogitRows)
+	if session.metal.prefillScratch == nil || session.metal.prefillRows != 3 || session.metal.prefillLogitRows != 1 {
+		t.Fatalf("after prefill: prefillScratch=%v rows=%d logitRows=%d", session.metal.prefillScratch, session.metal.prefillRows, session.metal.prefillLogitRows)
 	}
-	var prefillScratch = session.metal.scratch
+	var prefillScratch = session.metal.prefillScratch
 
-	// First decode allocates rows=1, logitRows=1 scratch.
+	// First decode allocates rows=1, logitRows=1 scratch while retaining prefill scratch.
 	if row, err = session.Decode(7); err != nil {
 		t.Fatal(err)
 	}
 	compareCachedRow(t, cpu, append(slices.Clone(prefix), 7), row)
-	var decodeScratch = session.metal.scratch
-	if decodeScratch == nil || decodeScratch == prefillScratch || session.metal.scratchRows != 1 || session.metal.scratchLogitRows != 1 {
-		t.Fatalf("after first decode: scratch=%v rows=%d logitRows=%d", decodeScratch, session.metal.scratchRows, session.metal.scratchLogitRows)
+	var decodeScratch = session.metal.decodeScratch
+	if decodeScratch == nil || decodeScratch == prefillScratch || session.metal.prefillScratch != prefillScratch {
+		t.Fatalf("after first decode: decodeScratch=%p prefillScratch=%p (want retained %p)", decodeScratch, session.metal.prefillScratch, prefillScratch)
 	}
 
-	// Subsequent decodes reuse the exact same scratch instance.
+	// Subsequent decodes reuse the exact same decode scratch instance.
 	if row, err = session.Decode(2); err != nil {
 		t.Fatal(err)
 	}
 	compareCachedRow(t, cpu, append(slices.Clone(prefix), 7, 2), row)
-	if session.metal.scratch != decodeScratch {
-		t.Fatalf("second decode reallocated scratch: got %p, want %p", session.metal.scratch, decodeScratch)
+	if session.metal.decodeScratch != decodeScratch {
+		t.Fatalf("second decode reallocated scratch: got %p, want %p", session.metal.decodeScratch, decodeScratch)
 	}
 
-	// Reset and Prefill with different row count reallocates cleanly.
+	// Reset and Prefill with the same row count reuses prefillScratch and keeps decodeScratch.
+	session.Reset()
+	if row, err = session.Prefill(prefix); err != nil {
+		t.Fatal(err)
+	}
+	compareCachedRow(t, cpu, prefix, row)
+	if session.metal.prefillScratch != prefillScratch || session.metal.decodeScratch != decodeScratch {
+		t.Fatalf("after reset+prefill(3): prefillScratch=%p (want %p), decodeScratch=%p (want %p)",
+			session.metal.prefillScratch, prefillScratch, session.metal.decodeScratch, decodeScratch)
+	}
+
+	// Reset and Prefill with different row count reallocates prefillScratch while retaining decodeScratch.
 	session.Reset()
 	if row, err = session.Prefill(prefix[:2]); err != nil {
 		t.Fatal(err)
 	}
 	compareCachedRow(t, cpu, prefix[:2], row)
-	if session.metal.scratch == nil || session.metal.scratch == decodeScratch || session.metal.scratchRows != 2 {
-		t.Fatalf("after reset+prefill(2): scratch=%p rows=%d", session.metal.scratch, session.metal.scratchRows)
+	if session.metal.prefillScratch == nil || session.metal.prefillScratch == decodeScratch || session.metal.prefillRows != 2 || session.metal.decodeScratch != decodeScratch {
+		t.Fatalf("after reset+prefill(2): prefillScratch=%p rows=%d decodeScratch=%p", session.metal.prefillScratch, session.metal.prefillRows, session.metal.decodeScratch)
 	}
 
 	// Error during step releases cached scratch and recovers on retry.
@@ -404,15 +415,15 @@ func TestMetalSessionScratchReuse(t *testing.T) {
 	if _, err = session.DecodeContext(cancelAtMetalWait{Context: submitted, cancel: cancelSubmitted}, 3); !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled decode: got %v, want context.Canceled", err)
 	}
-	if session.metal.scratch != nil {
+	if session.metal.decodeScratch != nil || session.metal.prefillScratch != nil {
 		t.Fatal("expected scratch to be released after failed decode")
 	}
 	if row, err = session.Decode(3); err != nil {
 		t.Fatal(err)
 	}
 	compareCachedRow(t, cpu, append(slices.Clone(prefix[:2]), 3), row)
-	if session.metal.scratch == nil || session.metal.scratchRows != 1 {
-		t.Fatalf("recovery decode: scratch=%v rows=%d", session.metal.scratch, session.metal.scratchRows)
+	if session.metal.decodeScratch == nil {
+		t.Fatalf("recovery decode: decodeScratch=%v", session.metal.decodeScratch)
 	}
 
 	// Concurrent sessions each maintain independent scratch without races.
@@ -439,7 +450,7 @@ func TestMetalSessionScratchReuse(t *testing.T) {
 	if err = session.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if session.metal.scratch != nil || session.metal.caches != nil {
+	if session.metal.decodeScratch != nil || session.metal.prefillScratch != nil || session.metal.caches != nil {
 		t.Fatal("expected session.Close() to release scratch and caches")
 	}
 	if err = second.Close(); err != nil {
