@@ -168,8 +168,7 @@ func (d *Decoder) runMetalScope(ctx context.Context, scratch *metalAttentionScra
 	}
 	var hidden = scratch.normalized
 	if scratch.last != nil {
-		var lastRow = [1]int64{int64(len(tokens)) - 1}
-		if err = scope.GatherRows(hidden, lastRow[:], scratch.last); err != nil {
+		if err = scope.SliceAxis(hidden, scratch.last, 0, len(tokens)-1, 1); err != nil {
 			return fmt.Errorf("llama: final prompt row: %w", err)
 		}
 		hidden = scratch.last
