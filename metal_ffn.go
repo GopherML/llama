@@ -26,7 +26,7 @@ func (m *metalModel) begin(ctx context.Context, config Config, rows int64) (scra
 }
 
 type metalFFNWeights struct {
-	gate, up, down *gpu.Tensor
+	gate, up, gateUp, down *gpu.Tensor
 }
 
 func newMetalFFNScratch(model *metalModel, rows, dim, ffnDim int64) (out *metalFFNScratch, err error) {
@@ -124,15 +124,28 @@ func (s *metalFFNScratch) execute(ctx context.Context, weights metalFFNWeights) 
 }
 
 type metalFFNActivations struct {
-	gate, up, activated, output *gpu.Tensor
+	gate, up, gateUp, activated, output *gpu.Tensor
 }
 
 func (s metalFFNActivations) encode(scope *gpu.Scope, input *gpu.Tensor, weights metalFFNWeights) (err error) {
-	if err = scope.MatMulRightTranspose(input, weights.gate, s.gate); err != nil {
-		return err
-	}
-	if err = scope.MatMulRightTranspose(input, weights.up, s.up); err != nil {
-		return err
+	if weights.gateUp != nil {
+		var ffnDim = int(s.gate.Shape()[1])
+		if err = scope.MatMulRightTranspose(input, weights.gateUp, s.gateUp); err != nil {
+			return err
+		}
+		if err = scope.SliceAxis(s.gateUp, s.gate, 1, 0, 1); err != nil {
+			return err
+		}
+		if err = scope.SliceAxis(s.gateUp, s.up, 1, ffnDim, 1); err != nil {
+			return err
+		}
+	} else {
+		if err = scope.MatMulRightTranspose(input, weights.gate, s.gate); err != nil {
+			return err
+		}
+		if err = scope.MatMulRightTranspose(input, weights.up, s.up); err != nil {
+			return err
+		}
 	}
 	if err = scope.SwiGLU(s.gate, s.up, s.activated); err != nil {
 		return err

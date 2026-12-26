@@ -83,6 +83,10 @@ func (m *metalModel) effectiveKVCacheDType() gpu.DType {
 	return m.kvCacheDType
 }
 
+func (m *metalModel) packQuantized() bool {
+	return m != nil && m.attention && m.weightDType.IsQuantized()
+}
+
 func (m *metalModel) upload(shape []int64, values []float32) (out *gpu.Tensor, err error) {
 	var weight *gpu.Tensor
 	if weight, err = m.device.NewFloat32(shape); err != nil {

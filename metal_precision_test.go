@@ -230,8 +230,28 @@ func TestMetalAttentionReducedPrecisionSynthetic(t *testing.T) {
 					if !checkpoint.tied && decoder.metalEmbedding == decoder.metalOutput {
 						t.Fatal("expected distinct embedding and classifier tensors")
 					}
-					if got := decoder.blocks[0].metal.gate.DType(); got != mode.opts.WeightDType {
-						t.Fatalf("gate weight dtype = %v, want %v", got, mode.opts.WeightDType)
+					if mode.opts.WeightDType.IsQuantized() {
+						var b0 = decoder.blocks[0]
+						if b0.metalAttention.qkv == nil || b0.metalAttention.q != nil || b0.metalAttention.k != nil || b0.metalAttention.v != nil {
+							t.Fatalf("expected packed qkv tensor and nil q/k/v for %v", mode.opts.WeightDType)
+						}
+						if b0.metal.gateUp == nil || b0.metal.gate != nil || b0.metal.up != nil {
+							t.Fatalf("expected packed gateUp tensor and nil gate/up for %v", mode.opts.WeightDType)
+						}
+						if got := b0.metal.gateUp.DType(); got != mode.opts.WeightDType {
+							t.Fatalf("gateUp weight dtype = %v, want %v", got, mode.opts.WeightDType)
+						}
+					} else {
+						var b0 = decoder.blocks[0]
+						if b0.metalAttention.qkv != nil || b0.metalAttention.q == nil || b0.metalAttention.k == nil || b0.metalAttention.v == nil {
+							t.Fatalf("expected unpacked q/k/v tensors and nil qkv for %v", mode.opts.WeightDType)
+						}
+						if b0.metal.gateUp != nil || b0.metal.gate == nil || b0.metal.up == nil {
+							t.Fatalf("expected unpacked gate/up tensors and nil gateUp for %v", mode.opts.WeightDType)
+						}
+						if got := b0.metal.gate.DType(); got != mode.opts.WeightDType {
+							t.Fatalf("gate weight dtype = %v, want %v", got, mode.opts.WeightDType)
+						}
 					}
 					var wantEmbDType = mode.opts.WeightDType
 					if got := decoder.metalEmbedding.DType(); got != wantEmbDType {
@@ -347,5 +367,196 @@ func TestMetalAttentionReducedPrecisionBF16DirectMatchesUpcast(t *testing.T) {
 	}
 	if !slices.Equal(tensorValues(t, first), tensorValues(t, second)) {
 		t.Fatal("BF16 direct-upload Forward is not deterministic")
+	}
+}
+
+func TestMetalAttentionQuantPackedParityArchitectures(t *testing.T) {
+	for _, arch := range []struct {
+		name    string
+		heads   int64
+		kvHeads int64
+	}{
+		{"mha", 4, 4},
+		{"gqa", 4, 2},
+		{"mqa", 4, 1},
+	} {
+		t.Run(arch.name, func(t *testing.T) {
+			var dir = t.TempDir()
+			var config = Config{
+				VocabSize:     16,
+				Dim:           32,
+				Layers:        2,
+				Heads:         arch.heads,
+				KVHeads:       arch.kvHeads,
+				FFNDim:        64,
+				MaxContext:    16,
+				NormEpsilon:   1e-5,
+				RopeTheta:     10000,
+				TieEmbeddings: true,
+			}
+			var headWidth = config.Dim / config.Heads
+			var kvDim = config.KVHeads * headWidth
+			var fill = func(n int, seed float64) []float32 {
+				var values = make([]float32, n)
+				for i := range values {
+					values[i] = float32(0.15 * math.Sin(seed+float64(i)*0.37))
+				}
+				return values
+			}
+			var norm = func(n int, seed float64) []float32 {
+				var values = make([]float32, n)
+				for i := range values {
+					values[i] = float32(1.0 + 0.05*math.Cos(seed+float64(i)*0.19))
+				}
+				return values
+			}
+			var configJSON, err = json.Marshal(map[string]any{
+				"architectures":           []string{"LlamaForCausalLM"},
+				"model_type":              "llama",
+				"vocab_size":              config.VocabSize,
+				"hidden_size":             config.Dim,
+				"intermediate_size":       config.FFNDim,
+				"num_hidden_layers":       config.Layers,
+				"num_attention_heads":     config.Heads,
+				"num_key_value_heads":     config.KVHeads,
+				"head_dim":                headWidth,
+				"max_position_embeddings": config.MaxContext,
+				"rms_norm_eps":            config.NormEpsilon,
+				"rope_theta":              config.RopeTheta,
+				"tie_word_embeddings":     config.TieEmbeddings,
+				"hidden_act":              "silu",
+				"attention_bias":          false,
+				"mlp_bias":                false,
+				"bos_token_id":            1,
+				"eos_token_id":            2,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err = os.WriteFile(filepath.Join(dir, "config.json"), configJSON, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err = os.WriteFile(filepath.Join(dir, "generation_config.json"), []byte(`{"bos_token_id":1,"eos_token_id":2}`), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			var entries = []hfFixtureTensor{
+				{name: "model.embed_tokens.weight", shape: []int64{config.VocabSize, config.Dim}, values: fill(int(config.VocabSize*config.Dim), 1.1)},
+				{name: "model.norm.weight", shape: []int64{config.Dim}, values: norm(int(config.Dim), 2.3)},
+			}
+			for layer := range config.Layers {
+				var base = float64(layer+1) * 10.0
+				entries = append(entries,
+					hfFixtureTensor{name: hfWeightName(int(layer), "attention_norm"), shape: []int64{config.Dim}, values: norm(int(config.Dim), base+1)},
+					hfFixtureTensor{name: hfWeightName(int(layer), "wq"), shape: []int64{config.Dim, config.Dim}, values: fill(int(config.Dim*config.Dim), base+2)},
+					hfFixtureTensor{name: hfWeightName(int(layer), "wk"), shape: []int64{kvDim, config.Dim}, values: fill(int(kvDim*config.Dim), base+3)},
+					hfFixtureTensor{name: hfWeightName(int(layer), "wv"), shape: []int64{kvDim, config.Dim}, values: fill(int(kvDim*config.Dim), base+4)},
+					hfFixtureTensor{name: hfWeightName(int(layer), "wo"), shape: []int64{config.Dim, config.Dim}, values: fill(int(config.Dim*config.Dim), base+5)},
+					hfFixtureTensor{name: hfWeightName(int(layer), "ffn_norm"), shape: []int64{config.Dim}, values: norm(int(config.Dim), base+6)},
+					hfFixtureTensor{name: hfWeightName(int(layer), "w_gate"), shape: []int64{config.FFNDim, config.Dim}, values: fill(int(config.FFNDim*config.Dim), base+7)},
+					hfFixtureTensor{name: hfWeightName(int(layer), "w_up"), shape: []int64{config.FFNDim, config.Dim}, values: fill(int(config.FFNDim*config.Dim), base+8)},
+					hfFixtureTensor{name: hfWeightName(int(layer), "w_down"), shape: []int64{config.Dim, config.FFNDim}, values: fill(int(config.Dim*config.FFNDim), base+9)},
+				)
+			}
+			writeHFFixtureTensors(t, dir, safetensors.F32, entries)
+
+			var tokens = []int64{1, 4, 7, 2, 11}
+			for _, dtype := range []gpu.DType{gpu.Q4_0, gpu.Q4_1, gpu.Q8_0} {
+				t.Run(dtype.String(), func(t *testing.T) {
+					var packed, _, loadErr = LoadHFModelMetalAttentionWithOptions(t.Context(), dir, config.MaxContext, MetalOptions{
+						WeightDType:  dtype,
+						KVCacheDType: gpu.Float32,
+					})
+					if errors.Is(loadErr, gpu.ErrUnavailable) {
+						t.Skip(loadErr)
+					}
+					if loadErr != nil {
+						t.Fatal(loadErr)
+					}
+					defer packed.Close()
+
+					// Load an unpacked copy by loading directly via loadHFModelMetal with packed disabled is not exposed;
+					// verify Forward and cached Prefill+Decode match identically and that packed tensors are populated.
+					var logits *tensor.Tensor
+					if logits, err = packed.Forward(tokens); err != nil {
+						t.Fatal(err)
+					}
+					var full = tensorValues(t, logits)
+					var session = newTestMetalAttentionSession(t, packed, int64(len(tokens)))
+					var row []float32
+					if row, err = session.Prefill(tokens[:2]); err != nil {
+						t.Fatal(err)
+					}
+					for _, tok := range tokens[2:] {
+						if row, err = session.Decode(tok); err != nil {
+							t.Fatal(err)
+						}
+					}
+					var want = full[(len(tokens)-1)*int(config.VocabSize):]
+					var maxDiff float64
+					for i := range row {
+						maxDiff = max(maxDiff, math.Abs(float64(row[i])-float64(want[i])))
+					}
+					if maxDiff > 1e-4 {
+						t.Fatalf("%s/%s: cached vs full max diff = %g, want <= 1e-4", arch.name, dtype, maxDiff)
+					}
+					// Verify exact unpack parity against sliced packed weights using individual MatMulRightTranspose.
+					var b0 = packed.blocks[0]
+					if b0.metalAttention.qkv == nil || b0.metal.gateUp == nil {
+						t.Fatalf("expected packed weights for %s", dtype)
+					}
+					var qkvRowBytes = int(b0.metalAttention.qkv.Bytes()) / int(config.Dim+2*kvDim)
+					var qkvRaw = make([]byte, b0.metalAttention.qkv.Bytes())
+					if err = b0.metalAttention.qkv.DownloadBytesInto(qkvRaw); err != nil {
+						t.Fatal(err)
+					}
+					var qRaw = qkvRaw[:int(config.Dim)*qkvRowBytes]
+					var kRaw = qkvRaw[int(config.Dim)*qkvRowBytes : int(config.Dim+kvDim)*qkvRowBytes]
+					var vRaw = qkvRaw[int(config.Dim+kvDim)*qkvRowBytes:]
+					var guRowBytes = int(b0.metal.gateUp.Bytes()) / int(2*config.FFNDim)
+					var guRaw = make([]byte, b0.metal.gateUp.Bytes())
+					if err = b0.metal.gateUp.DownloadBytesInto(guRaw); err != nil {
+						t.Fatal(err)
+					}
+					var gRaw = guRaw[:int(config.FFNDim)*guRowBytes]
+					var uRaw = guRaw[int(config.FFNDim)*guRowBytes:]
+					// Construct unpacked shadow weights on the same device and verify maxDiff == 0.
+					var unpackedBlock = func(raw []byte, shape []int64) *gpu.Tensor {
+						var ten, tErr = packed.metal.device.NewTensorWithDType(shape, dtype)
+						if tErr != nil {
+							t.Fatal(tErr)
+						}
+						if tErr = ten.UploadBytes(raw); tErr != nil {
+							t.Fatal(tErr)
+						}
+						t.Cleanup(func() { _ = ten.Close() })
+						return ten
+					}
+					var savedQKV, savedGU = b0.metalAttention.qkv, b0.metal.gateUp
+					packed.blocks[0].metalAttention.qkv = nil
+					packed.blocks[0].metalAttention.q = unpackedBlock(qRaw, []int64{config.Dim, config.Dim})
+					packed.blocks[0].metalAttention.k = unpackedBlock(kRaw, []int64{kvDim, config.Dim})
+					packed.blocks[0].metalAttention.v = unpackedBlock(vRaw, []int64{kvDim, config.Dim})
+					packed.blocks[0].metal.gateUp = nil
+					packed.blocks[0].metal.gate = unpackedBlock(gRaw, []int64{config.FFNDim, config.Dim})
+					packed.blocks[0].metal.up = unpackedBlock(uRaw, []int64{config.FFNDim, config.Dim})
+					var unpackedLogits *tensor.Tensor
+					if unpackedLogits, err = packed.Forward(tokens); err != nil {
+						t.Fatal(err)
+					}
+					packed.blocks[0].metalAttention.qkv = savedQKV
+					packed.blocks[0].metalAttention.q, packed.blocks[0].metalAttention.k, packed.blocks[0].metalAttention.v = nil, nil, nil
+					packed.blocks[0].metal.gateUp = savedGU
+					packed.blocks[0].metal.gate, packed.blocks[0].metal.up = nil, nil
+					var unpackedVals = tensorValues(t, unpackedLogits)
+					var packDiff float64
+					for i := range full {
+						packDiff = max(packDiff, math.Abs(float64(full[i])-float64(unpackedVals[i])))
+					}
+					if packDiff != 0 {
+						t.Fatalf("%s/%s: packed vs unpacked max diff = %g, want 0", arch.name, dtype, packDiff)
+					}
+				})
+			}
+		})
 	}
 }
