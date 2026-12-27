@@ -268,7 +268,23 @@ func interleaveRotaryRowsUint16(values []uint16, headCount, headWidth, inputWidt
 	return adjacent
 }
 
+func validateFiniteFloat32(name string, values []float32) error {
+	for index, value := range values {
+		if !finite(float64(value)) {
+			return fmt.Errorf("llama: %s contains nonfinite value at %d", name, index)
+		}
+	}
+	return nil
+}
+
 func (d *Decoder) loadHFMetalWeights(ctx context.Context, checkpoint *safetensors.File, descriptors map[string]safetensors.Tensor, headWidth int64) (err error) {
+	var (
+		pack       = d.metal.packQuantized()
+		pendingQ   []float32
+		pendingK   []float32
+		pendingGat []float32
+		kvDim      = d.config.KVHeads * headWidth
+	)
 	if err = d.visitWeights(Weights{}, func(layer int, weight decoderWeight) (readErr error) {
 		if readErr = ctx.Err(); readErr != nil {
 			return readErr
@@ -300,6 +316,59 @@ func (d *Decoder) loadHFMetalWeights(ctx context.Context, checkpoint *safetensor
 			values = interleaveRotaryRows(values, d.config.Heads, headWidth, d.config.Dim)
 		case "wk":
 			values = interleaveRotaryRows(values, d.config.KVHeads, headWidth, d.config.Dim)
+		}
+		if pack && layer >= 0 {
+			switch weight.name {
+			case "wq":
+				if readErr = validateFiniteFloat32(name, values); readErr != nil {
+					return readErr
+				}
+				pendingQ = values
+				return nil
+			case "wk":
+				if readErr = validateFiniteFloat32(name, values); readErr != nil {
+					return readErr
+				}
+				pendingK = values
+				return nil
+			case "wv":
+				if readErr = validateFiniteFloat32(name, values); readErr != nil {
+					return readErr
+				}
+				var packed = make([]float32, len(pendingQ)+len(pendingK)+len(values))
+				var n = copy(packed, pendingQ)
+				n += copy(packed[n:], pendingK)
+				copy(packed[n:], values)
+				pendingQ, pendingK = nil, nil
+				var qkv *gpu.Tensor
+				qkv, readErr = d.metal.uploadWithDType([]int64{d.config.Dim + 2*kvDim, d.config.Dim}, packed, targetDType)
+				if readErr != nil {
+					return fmt.Errorf("llama: layer %d qkv: %w", layer, readErr)
+				}
+				d.blocks[layer].metalAttention.qkv = qkv
+				return nil
+			case "w_gate":
+				if readErr = validateFiniteFloat32(name, values); readErr != nil {
+					return readErr
+				}
+				pendingGat = values
+				return nil
+			case "w_up":
+				if readErr = validateFiniteFloat32(name, values); readErr != nil {
+					return readErr
+				}
+				var packed = make([]float32, len(pendingGat)+len(values))
+				var n = copy(packed, pendingGat)
+				copy(packed[n:], values)
+				pendingGat = nil
+				var gateUp *gpu.Tensor
+				gateUp, readErr = d.metal.uploadWithDType([]int64{2 * d.config.FFNDim, d.config.Dim}, packed, targetDType)
+				if readErr != nil {
+					return fmt.Errorf("llama: layer %d gate_up: %w", layer, readErr)
+				}
+				d.blocks[layer].metal.gateUp = gateUp
+				return nil
+			}
 		}
 		return weight.store(name, values, d.metal)
 	}); err != nil {

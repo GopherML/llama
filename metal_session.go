@@ -74,12 +74,12 @@ type metalSession struct {
 	updates          []*gpu.KVAppend
 }
 
-func (s *metalSession) acquireScratch(device *gpu.Device, config Config, rows, logitRows int64) (*metalAttentionScratch, error) {
+func (s *metalSession) acquireScratch(device *gpu.Device, config Config, rows, logitRows int64, packed bool) (*metalAttentionScratch, error) {
 	if rows == 1 && logitRows == 1 {
 		if s.decodeScratch != nil {
 			return s.decodeScratch, nil
 		}
-		scratch, err := newMetalAttentionScratch(device, config, 1, 1)
+		scratch, err := newMetalAttentionScratch(device, config, 1, 1, packed)
 		if err != nil {
 			return nil, err
 		}
@@ -90,7 +90,7 @@ func (s *metalSession) acquireScratch(device *gpu.Device, config Config, rows, l
 		return s.prefillScratch, nil
 	}
 	s.closePrefillScratch()
-	scratch, err := newMetalAttentionScratch(device, config, rows, logitRows)
+	scratch, err := newMetalAttentionScratch(device, config, rows, logitRows, packed)
 	if err != nil {
 		return nil, err
 	}
@@ -163,7 +163,7 @@ func (s *Session) runMetalStep(ctx context.Context, tokens []int64, prefill bool
 		rows    = int64(len(tokens))
 		scratch *metalAttentionScratch
 	)
-	if scratch, err = state.acquireScratch(d.metal.device, d.config, rows, 1); err != nil {
+	if scratch, err = state.acquireScratch(d.metal.device, d.config, rows, 1, d.metal.packQuantized()); err != nil {
 		return nil, fmt.Errorf("llama: allocate Metal attention scratch: %w", err)
 	}
 	if cap(state.updates) < len(state.caches) {
