@@ -72,6 +72,7 @@ type metalSession struct {
 	prefillRows      int64
 	prefillLogitRows int64
 	updates          []*gpu.KVAppend
+	logitsBuf        []float32
 }
 
 func (s *metalSession) acquireScratch(device *gpu.Device, config Config, rows, logitRows int64, packed bool) (*metalAttentionScratch, error) {
@@ -138,7 +139,21 @@ func (s *metalSession) reset() {
 	s.position = 0
 }
 
+func (s *metalSession) ensureLogitsBuf(vocabSize int64) []float32 {
+	want := int(vocabSize)
+	if cap(s.logitsBuf) < want {
+		s.logitsBuf = make([]float32, want)
+	} else {
+		s.logitsBuf = s.logitsBuf[:want]
+	}
+	return s.logitsBuf
+}
+
 func (s *Session) runMetalStep(ctx context.Context, tokens []int64, prefill bool) (out []float32, err error) {
+	return s.runMetalStepInto(ctx, tokens, prefill, nil)
+}
+
+func (s *Session) runMetalStepInto(ctx context.Context, tokens []int64, prefill bool, dst []float32) (out []float32, err error) {
 	var d, state = s.decoder, s.metal
 	d.metal.mu.RLock()
 	defer d.metal.mu.RUnlock()
@@ -177,7 +192,7 @@ func (s *Session) runMetalStep(ctx context.Context, tokens []int64, prefill bool
 		discardMetalAppends(updates)
 		clear(updates)
 	}()
-	if out, err = d.metalLogits(ctx, tokens, state.position, state.caches, updates, scratch, true); err != nil {
+	if out, err = d.metalLogitsInto(ctx, tokens, state.position, state.caches, updates, scratch, true, dst); err != nil {
 		state.closeScratch()
 		return nil, err
 	}
@@ -196,4 +211,66 @@ func (s *Session) runMetalStep(ctx context.Context, tokens []int64, prefill bool
 	}
 	state.position = next
 	return out, nil
+}
+
+// runMetalStepGreedy runs a Metal prefill or decode step reusing state.logitsBuf
+// and validating finiteness + selecting the greedy argmax in a single host pass.
+func (s *Session) runMetalStepGreedy(ctx context.Context, tokens []int64, prefill bool) (nextID int64, err error) {
+	var d, state = s.decoder, s.metal
+	d.metal.mu.RLock()
+	defer d.metal.mu.RUnlock()
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	if state.caches == nil {
+		return 0, fmt.Errorf("llama: Metal session: %w", gpu.ErrClosed)
+	}
+	if prefill {
+		err = s.validatePrefill(tokens, state.position)
+	} else {
+		err = s.validateDecode(tokens[0], state.position)
+	}
+	if err != nil {
+		return 0, err
+	}
+	if err = ctx.Err(); err != nil {
+		return 0, err
+	}
+
+	var (
+		rows    = int64(len(tokens))
+		scratch *metalAttentionScratch
+	)
+	if scratch, err = state.acquireScratch(d.metal.device, d.config, rows, 1, d.metal.packQuantized()); err != nil {
+		return 0, fmt.Errorf("llama: allocate Metal attention scratch: %w", err)
+	}
+	if cap(state.updates) < len(state.caches) {
+		state.updates = make([]*gpu.KVAppend, len(state.caches))
+	} else {
+		state.updates = state.updates[:len(state.caches)]
+		clear(state.updates)
+	}
+	var updates = state.updates
+	defer func() {
+		discardMetalAppends(updates)
+		clear(updates)
+	}()
+	var dst = state.ensureLogitsBuf(d.config.VocabSize)
+	var out []float32
+	if out, err = d.metalLogitsInto(ctx, tokens, state.position, state.caches, updates, scratch, true, dst); err != nil {
+		state.closeScratch()
+		return 0, err
+	}
+	var next = state.position + rows
+	if nextID, err = greedySessionLogits(ctx, out, next); err != nil {
+		state.closeScratch()
+		return 0, err
+	}
+
+	for layer, update := range updates {
+		if err = update.Publish(); err != nil {
+			return 0, fmt.Errorf("llama: publish Metal KV cache for layer %d: %w", layer, err)
+		}
+	}
+	state.position = next
+	return nextID, nil
 }

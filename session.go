@@ -149,7 +149,9 @@ func (s *Session) DecodeContext(ctx context.Context, token int64) (out []float32
 		return nil, fmt.Errorf("llama: session is uninitialized")
 	}
 	if s.metal != nil {
-		return s.runMetalStep(ctx, []int64{token}, false)
+		var tok [1]int64
+		tok[0] = token
+		return s.runMetalStep(ctx, tok[:], false)
 	}
 	if err = s.validateDecode(token, s.position); err != nil {
 		return nil, err
@@ -246,6 +248,22 @@ func validateSessionLogits(ctx context.Context, values []float32, next int64) (e
 		}
 	}
 	return ctx.Err()
+}
+
+func greedySessionLogits(ctx context.Context, values []float32, next int64) (int64, error) {
+	best := 0
+	for id, value := range values {
+		if !finite(float64(value)) {
+			return 0, fmt.Errorf("llama: nonfinite logit at position %d for ID %d", next-1, id)
+		}
+		if value > values[best] {
+			best = id
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	return int64(best), nil
 }
 
 // attendCached computes one query row. The length of scores is the populated

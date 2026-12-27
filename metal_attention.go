@@ -121,6 +121,12 @@ func (d *Decoder) forwardMetalPrefix(ctx context.Context, tokens []int64) (out *
 // owns the model read lock, private caches and cleanup of each staged append.
 // When scratch is nil, a temporary scratch is allocated and closed per call.
 func (d *Decoder) metalLogits(ctx context.Context, tokens []int64, position int64, caches []*gpu.KVCache, updates []*gpu.KVAppend, scratch *metalAttentionScratch, lastOnly bool) (out []float32, err error) {
+	return d.metalLogitsInto(ctx, tokens, position, caches, updates, scratch, lastOnly, nil)
+}
+
+// metalLogitsInto is metalLogits downloading into dst when len(dst) matches the
+// logit element count, avoiding a per-step host allocation.
+func (d *Decoder) metalLogitsInto(ctx context.Context, tokens []int64, position int64, caches []*gpu.KVCache, updates []*gpu.KVAppend, scratch *metalAttentionScratch, lastOnly bool, dst []float32) (out []float32, err error) {
 	if err = ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -144,7 +150,12 @@ func (d *Decoder) metalLogits(ctx context.Context, tokens []int64, position int6
 
 	// The successful device allocation checked the byte count before this
 	// host allocation. Session callers own this slice and can validate it in place.
-	out = make([]float32, logitRows*d.config.VocabSize)
+	want := int(logitRows * d.config.VocabSize)
+	if len(dst) == want {
+		out = dst
+	} else {
+		out = make([]float32, want)
+	}
 	if err = scratch.logits.DownloadInto(out); err != nil {
 		return nil, fmt.Errorf("llama: download Metal logits: %w", err)
 	}
