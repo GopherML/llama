@@ -3,9 +3,11 @@ package llama
 import (
 	"crypto/sha256"
 	"encoding/binary"
+	"fmt"
 	"math"
 	"os"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -26,6 +28,59 @@ func BenchmarkLlama32SupplementalPrefill27(b *testing.B) {
 
 func BenchmarkLlama32SupplementalPrefill28(b *testing.B) {
 	benchmarkLlama32Prefill(b, 28, 374)
+}
+
+func BenchmarkLlama32SupplementalLongPrefill(b *testing.B) {
+	dir := os.Getenv("LLAMA_32_1B_MODEL_DIR")
+	if dir == "" {
+		b.Skip("set LLAMA_32_1B_MODEL_DIR to the pinned Meta snapshot")
+	}
+	verifyLlama32Snapshot(b, dir)
+	model, settings, err := LoadHFModel(dir, 512)
+	if err != nil {
+		b.Fatal(err)
+	}
+	vocab, err := tokenizer.LoadLlama3(dir, model.Config().VocabSize, settings.BOSID, settings.StopIDs)
+	if err != nil {
+		b.Fatal(err)
+	}
+	base := strings.Repeat(llama32LongPrompt+" ", 24)
+	allIDs, err := vocab.Encode(base)
+	if err != nil {
+		b.Fatal(err)
+	}
+	if len(allIDs) < 512 {
+		b.Fatalf("encoded long prompt has %d tokens, want >= 512", len(allIDs))
+	}
+	for _, rows := range []int{64, 128, 256, 512} {
+		b.Run(fmt.Sprintf("p%d", rows), func(b *testing.B) {
+			ids := allIDs[:rows]
+			var prefill time.Duration
+			var winner int64
+			for b.Loop() {
+				b.StopTimer()
+				session, sErr := model.NewSession(int64(len(ids)))
+				if sErr != nil {
+					b.Fatal(sErr)
+				}
+				b.StartTimer()
+				start := time.Now()
+				logits, pErr := session.Prefill(ids)
+				if pErr != nil {
+					b.Fatal(pErr)
+				}
+				winner, pErr = greedyToken(logits)
+				if pErr != nil {
+					b.Fatal(pErr)
+				}
+				prefill += time.Since(start)
+			}
+			sec := prefill.Seconds()
+			b.ReportMetric(1000*sec/float64(b.N), "ms/op")
+			b.ReportMetric(float64(rows*b.N)/sec, "prefill-tok/s")
+			b.Logf("rows=%d greedy=%d", rows, winner)
+		})
+	}
 }
 
 func benchmarkLlama32Prefill(b *testing.B, rows int, wantWinner int64) {

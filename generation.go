@@ -1,6 +1,7 @@
 package llama
 
 import (
+	"context"
 	"fmt"
 	"slices"
 )
@@ -60,11 +61,34 @@ func (d *Decoder) GenerateGreedyCached(prompt []int64, maxNewTokens int, stopIDs
 		return nil, err
 	}
 	defer session.Close()
+	suffix := make([]int64, 0, budget)
+	if session.metal != nil {
+		ctx := context.Background()
+		next, err := session.runMetalStepGreedy(ctx, prompt, true)
+		if err != nil {
+			return nil, fmt.Errorf("llama: generate token 1: %w", err)
+		}
+		for step := int64(1); step <= budget; step++ {
+			if slices.Contains(stopIDs, next) {
+				break
+			}
+			suffix = append(suffix, next)
+			if step == budget {
+				break
+			}
+			var tok [1]int64
+			tok[0] = next
+			next, err = session.runMetalStepGreedy(ctx, tok[:], false)
+			if err != nil {
+				return nil, fmt.Errorf("llama: generate token %d: %w", step+1, err)
+			}
+		}
+		return suffix, nil
+	}
 	row, err := session.Prefill(prompt)
 	if err != nil {
 		return nil, fmt.Errorf("llama: generate token 1: %w", err)
 	}
-	suffix := []int64{}
 	for step := int64(1); step <= budget; step++ {
 		next, err := greedyToken(row)
 		if err != nil {
