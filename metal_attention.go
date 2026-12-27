@@ -13,7 +13,7 @@ type metalAttentionWeights struct {
 	attentionNorm, q, k, v, qkv, o, ffnNorm *gpu.Tensor
 }
 
-func newMetalAttentionScratch(device *gpu.Device, config Config, rows, logitRows int64, packed bool) (out *metalAttentionScratch, err error) {
+func newMetalAttentionScratch(device *gpu.Device, config Config, rows, logitRows int64, packed, unpacked bool) (out *metalAttentionScratch, err error) {
 	var (
 		scratch metalAttentionScratch
 		hidden  = []int64{rows, config.Dim}
@@ -27,16 +27,10 @@ func newMetalAttentionScratch(device *gpu.Device, config Config, rows, logitRows
 	}{
 		{&scratch.hidden, hidden},
 		{&scratch.normalized, hidden},
-		{&scratch.q, hidden},
-		{&scratch.k, kv},
-		{&scratch.v, kv},
 		{&scratch.rotatedQ, hidden},
-		{&scratch.rotatedK, kv},
 		{&scratch.attended, hidden},
 		{&scratch.projected, hidden},
 		{&scratch.residual, hidden},
-		{&scratch.ffn.gate, wide},
-		{&scratch.ffn.up, wide},
 		{&scratch.ffn.activated, wide},
 		{&scratch.ffn.output, hidden},
 		{&scratch.logits, []int64{logitRows, config.VocabSize}},
@@ -44,6 +38,24 @@ func newMetalAttentionScratch(device *gpu.Device, config Config, rows, logitRows
 		if *item.dst, err = device.NewFloat32(item.shape); err != nil {
 			scratch.close()
 			return nil, err
+		}
+	}
+	if unpacked {
+		for _, item := range [...]struct {
+			dst   **gpu.Tensor
+			shape []int64
+		}{
+			{&scratch.q, hidden},
+			{&scratch.k, kv},
+			{&scratch.v, kv},
+			{&scratch.rotatedK, kv},
+			{&scratch.ffn.gate, wide},
+			{&scratch.ffn.up, wide},
+		} {
+			if *item.dst, err = device.NewFloat32(item.shape); err != nil {
+				scratch.close()
+				return nil, err
+			}
 		}
 	}
 	if packed {
@@ -124,6 +136,22 @@ func (d *Decoder) metalLogits(ctx context.Context, tokens []int64, position int6
 	return d.metalLogitsInto(ctx, tokens, position, caches, updates, scratch, lastOnly, nil)
 }
 
+func (d *Decoder) metalScratchLayout() (packed, unpacked bool) {
+	if len(d.blocks) == 0 {
+		packed = d.metal.packQuantized()
+		return packed, !packed
+	}
+	for _, block := range d.blocks {
+		if block.metalAttention.qkv != nil || block.metal.gateUp != nil {
+			packed = true
+		}
+		if block.metalAttention.qkv == nil || block.metal.gateUp == nil {
+			unpacked = true
+		}
+	}
+	return packed, unpacked
+}
+
 // metalLogitsInto is metalLogits downloading into dst when len(dst) matches the
 // logit element count, avoiding a per-step host allocation.
 func (d *Decoder) metalLogitsInto(ctx context.Context, tokens []int64, position int64, caches []*gpu.KVCache, updates []*gpu.KVAppend, scratch *metalAttentionScratch, lastOnly bool, dst []float32) (out []float32, err error) {
@@ -138,7 +166,8 @@ func (d *Decoder) metalLogitsInto(ctx context.Context, tokens []int64, position 
 		logitRows = 1
 	}
 	if scratch == nil {
-		if scratch, err = newMetalAttentionScratch(d.metal.device, d.config, rows, logitRows, d.metal.packQuantized()); err != nil {
+		var packed, unpacked = d.metalScratchLayout()
+		if scratch, err = newMetalAttentionScratch(d.metal.device, d.config, rows, logitRows, packed, unpacked); err != nil {
 			return nil, fmt.Errorf("llama: allocate Metal attention scratch: %w", err)
 		}
 		defer scratch.close()
@@ -215,17 +244,10 @@ func (d *Decoder) encodeMetalBlock(scope *gpu.Scope, s *metalAttentionScratch, b
 		return nil, err
 	}
 	if w.qkv != nil {
-		var kvDim = d.config.KVHeads * headWidth
 		if err = scope.MatMulRightTranspose(s.normalized, w.qkv, s.qkv); err != nil {
 			return nil, err
 		}
-		if err = scope.SliceAxis(s.qkv, s.q, 1, 0, 1); err != nil {
-			return nil, err
-		}
-		if err = scope.SliceAxis(s.qkv, s.k, 1, int(d.config.Dim), 1); err != nil {
-			return nil, err
-		}
-		if err = scope.SliceAxis(s.qkv, s.v, 1, int(d.config.Dim+kvDim), 1); err != nil {
+		if update, err = scope.QKVRoPEAppendKV(s.qkv, m.cosine, m.sine, s.rotatedQ, cache, d.config.Heads, d.config.KVHeads, headWidth, position, 0); err != nil {
 			return nil, err
 		}
 	} else {
@@ -238,15 +260,15 @@ func (d *Decoder) encodeMetalBlock(scope *gpu.Scope, s *metalAttentionScratch, b
 		if err = scope.MatMulRightTranspose(s.normalized, w.v, s.v); err != nil {
 			return nil, err
 		}
-	}
-	if err = scope.RotatePairs(s.q, m.cosine, m.sine, s.rotatedQ, headWidth, position, 0); err != nil {
-		return nil, err
-	}
-	if err = scope.RotatePairs(s.k, m.cosine, m.sine, s.rotatedK, headWidth, position, 0); err != nil {
-		return nil, err
-	}
-	if update, err = scope.AppendKV(cache, s.rotatedK, s.v, position); err != nil {
-		return nil, err
+		if err = scope.RotatePairs(s.q, m.cosine, m.sine, s.rotatedQ, headWidth, position, 0); err != nil {
+			return nil, err
+		}
+		if err = scope.RotatePairs(s.k, m.cosine, m.sine, s.rotatedK, headWidth, position, 0); err != nil {
+			return nil, err
+		}
+		if update, err = scope.AppendKV(cache, s.rotatedK, s.v, position); err != nil {
+			return nil, err
+		}
 	}
 	if err = scope.CausalAttention(s.rotatedQ, cache, s.attended, position); err != nil {
 		return update, err

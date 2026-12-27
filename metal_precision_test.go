@@ -560,3 +560,109 @@ func TestMetalAttentionQuantPackedParityArchitectures(t *testing.T) {
 		})
 	}
 }
+
+func TestMetalFusedPackedScratchAndChunkedPrefill(t *testing.T) {
+	var dir = t.TempDir()
+	var config, _ = makeQuantCompatibleHFCheckpoint(t, dir, true, safetensors.F32)
+	var tokens = []int64{1, 4, 7, 2, 11}
+	for _, dtype := range []gpu.DType{gpu.Q4_0, gpu.Q8_0} {
+		for _, kv := range []struct {
+			name  string
+			dtype gpu.DType
+			tol   float64
+		}{
+			{"kv32", gpu.Float32, 1e-4},
+			{"kv16", gpu.Float16, 2e-2},
+		} {
+			t.Run(dtype.String()+"/"+kv.name, func(t *testing.T) {
+				var decoder, _, err = LoadHFModelMetalAttentionWithOptions(t.Context(), dir, config.MaxContext, MetalOptions{
+					WeightDType:  dtype,
+					KVCacheDType: kv.dtype,
+				})
+				if errors.Is(err, gpu.ErrUnavailable) {
+					t.Skip(err)
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer decoder.Close()
+
+				var packed, unpacked = decoder.metalScratchLayout()
+				if !packed || unpacked {
+					t.Fatalf("metalScratchLayout() = (packed=%v, unpacked=%v), want (true, false)", packed, unpacked)
+				}
+
+				var scratch, sErr = newMetalAttentionScratch(decoder.metal.device, decoder.config, 2, 1, packed, unpacked)
+				if sErr != nil {
+					t.Fatal(sErr)
+				}
+				defer scratch.close()
+				if scratch.q != nil || scratch.k != nil || scratch.v != nil || scratch.rotatedK != nil || scratch.ffn.gate != nil || scratch.ffn.up != nil {
+					t.Fatalf("expected unused unpacked scratch tensors to be nil on packed path")
+				}
+				if scratch.qkv == nil || scratch.ffn.gateUp == nil || scratch.rotatedQ == nil || scratch.ffn.activated == nil {
+					t.Fatalf("expected packed scratch tensors to be allocated")
+				}
+
+				var logits *tensor.Tensor
+				if logits, err = decoder.Forward(tokens); err != nil {
+					t.Fatal(err)
+				}
+				var want = tensorValues(t, logits)[(len(tokens)-1)*int(config.VocabSize):]
+
+				// Also verify multi-row (rows>1) at position>0 directly via metalLogits.
+				var caches, cErr = newMetalCaches(decoder.metal.device, decoder.config, int64(len(tokens)), kv.dtype)
+				if cErr != nil {
+					t.Fatal(cErr)
+				}
+				defer closeMetalCaches(caches)
+				var updates = make([]*gpu.KVAppend, len(caches))
+				if _, err = decoder.metalLogits(t.Context(), tokens[:2], 0, caches, updates, nil, true); err != nil {
+					discardMetalAppends(updates)
+					t.Fatal(err)
+				}
+				for _, u := range updates {
+					if err = u.Publish(); err != nil {
+						discardMetalAppends(updates)
+						t.Fatal(err)
+					}
+				}
+				clear(updates)
+				var chunkOut []float32
+				if chunkOut, err = decoder.metalLogits(t.Context(), tokens[2:4], 2, caches, updates, nil, true); err != nil {
+					discardMetalAppends(updates)
+					t.Fatal(err)
+				}
+				for _, u := range updates {
+					if err = u.Publish(); err != nil {
+						discardMetalAppends(updates)
+						t.Fatal(err)
+					}
+				}
+				clear(updates)
+				var chunkWant = tensorValues(t, logits)[3*int(config.VocabSize) : 4*int(config.VocabSize)]
+				var chunkDiff float64
+				for i := range chunkOut {
+					chunkDiff = max(chunkDiff, math.Abs(float64(chunkOut[i])-float64(chunkWant[i])))
+				}
+				if chunkDiff > kv.tol {
+					t.Fatalf("%s/%s: chunked prefill (rows=2, pos=2) vs forward max diff = %g, want <= %g", dtype, kv.name, chunkDiff, kv.tol)
+				}
+
+				var got []float32
+				if got, err = decoder.metalLogits(t.Context(), tokens[4:], 4, caches, updates, nil, true); err != nil {
+					discardMetalAppends(updates)
+					t.Fatal(err)
+				}
+				discardMetalAppends(updates)
+				var maxDiff float64
+				for i := range got {
+					maxDiff = max(maxDiff, math.Abs(float64(got[i])-float64(want[i])))
+				}
+				if maxDiff > kv.tol {
+					t.Fatalf("%s/%s: chunked prefill+decode vs forward max diff = %g, want <= %g", dtype, kv.name, maxDiff, kv.tol)
+				}
+			})
+		}
+	}
+}
