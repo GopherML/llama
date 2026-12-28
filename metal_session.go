@@ -153,6 +153,44 @@ func (s *Session) runMetalStep(ctx context.Context, tokens []int64, prefill bool
 	return s.runMetalStepInto(ctx, tokens, prefill, nil)
 }
 
+func (s *Session) runMetalPrefillChunksLocked(ctx context.Context, tokens []int64, maxChunk int, packed, unpacked bool) (finalStart int, err error) {
+	var d, state = s.decoder, s.metal
+	if cap(state.updates) < len(state.caches) {
+		state.updates = make([]*gpu.KVAppend, len(state.caches))
+	} else {
+		state.updates = state.updates[:len(state.caches)]
+	}
+	var updates = state.updates
+	for start := 0; ; {
+		end := prefillChunkEnd(start, len(tokens), maxChunk)
+		if end == len(tokens) {
+			return start, nil
+		}
+		chunk := tokens[start:end]
+		scratch, sErr := state.acquireScratch(d.metal.device, d.config, int64(len(chunk)), 1, packed, unpacked)
+		if sErr != nil {
+			return 0, fmt.Errorf("llama: allocate Metal attention scratch: %w", sErr)
+		}
+		clear(updates)
+		if err = d.runMetalScopeLogits(ctx, scratch, chunk, int64(start), state.caches, updates, false); err != nil {
+			discardMetalAppends(updates)
+			clear(updates)
+			state.closeScratch()
+			return 0, err
+		}
+		for layer, update := range updates {
+			if err = update.Publish(); err != nil {
+				discardMetalAppends(updates)
+				clear(updates)
+				return 0, fmt.Errorf("llama: publish Metal KV cache for layer %d: %w", layer, err)
+			}
+		}
+		discardMetalAppends(updates)
+		clear(updates)
+		start = end
+	}
+}
+
 func (s *Session) runMetalStepInto(ctx context.Context, tokens []int64, prefill bool, dst []float32) (out []float32, err error) {
 	var d, state = s.decoder, s.metal
 	d.metal.mu.RLock()
@@ -175,9 +213,21 @@ func (s *Session) runMetalStepInto(ctx context.Context, tokens []int64, prefill 
 	}
 
 	var (
-		rows             = int64(len(tokens))
 		packed, unpacked = d.metalScratchLayout()
-		scratch          *metalAttentionScratch
+		pos              = state.position
+		stepTokens       = tokens
+	)
+	if prefill && len(tokens) > defaultMetalPrefillChunkSize {
+		var finalStart int
+		if finalStart, err = s.runMetalPrefillChunksLocked(ctx, tokens, defaultMetalPrefillChunkSize, packed, unpacked); err != nil {
+			return nil, err
+		}
+		pos = int64(finalStart)
+		stepTokens = tokens[finalStart:]
+	}
+	var (
+		rows    = int64(len(stepTokens))
+		scratch *metalAttentionScratch
 	)
 	if scratch, err = state.acquireScratch(d.metal.device, d.config, rows, 1, packed, unpacked); err != nil {
 		return nil, fmt.Errorf("llama: allocate Metal attention scratch: %w", err)
@@ -193,11 +243,11 @@ func (s *Session) runMetalStepInto(ctx context.Context, tokens []int64, prefill 
 		discardMetalAppends(updates)
 		clear(updates)
 	}()
-	if out, err = d.metalLogitsInto(ctx, tokens, state.position, state.caches, updates, scratch, true, dst); err != nil {
+	if out, err = d.metalLogitsInto(ctx, stepTokens, pos, state.caches, updates, scratch, true, dst); err != nil {
 		state.closeScratch()
 		return nil, err
 	}
-	var next = state.position + rows
+	var next = pos + rows
 	if err = validateSessionLogits(ctx, out, next); err != nil {
 		state.closeScratch()
 		return nil, err
@@ -238,9 +288,21 @@ func (s *Session) runMetalStepGreedy(ctx context.Context, tokens []int64, prefil
 	}
 
 	var (
-		rows             = int64(len(tokens))
 		packed, unpacked = d.metalScratchLayout()
-		scratch          *metalAttentionScratch
+		pos              = state.position
+		stepTokens       = tokens
+	)
+	if prefill && len(tokens) > defaultMetalPrefillChunkSize {
+		var finalStart int
+		if finalStart, err = s.runMetalPrefillChunksLocked(ctx, tokens, defaultMetalPrefillChunkSize, packed, unpacked); err != nil {
+			return 0, err
+		}
+		pos = int64(finalStart)
+		stepTokens = tokens[finalStart:]
+	}
+	var (
+		rows    = int64(len(stepTokens))
+		scratch *metalAttentionScratch
 	)
 	if scratch, err = state.acquireScratch(d.metal.device, d.config, rows, 1, packed, unpacked); err != nil {
 		return 0, fmt.Errorf("llama: allocate Metal attention scratch: %w", err)
@@ -258,11 +320,11 @@ func (s *Session) runMetalStepGreedy(ctx context.Context, tokens []int64, prefil
 	}()
 	var dst = state.ensureLogitsBuf(d.config.VocabSize)
 	var out []float32
-	if out, err = d.metalLogitsInto(ctx, tokens, state.position, state.caches, updates, scratch, true, dst); err != nil {
+	if out, err = d.metalLogitsInto(ctx, stepTokens, pos, state.caches, updates, scratch, true, dst); err != nil {
 		state.closeScratch()
 		return 0, err
 	}
-	var next = state.position + rows
+	var next = pos + rows
 	if nextID, err = greedySessionLogits(ctx, out, next); err != nil {
 		state.closeScratch()
 		return 0, err

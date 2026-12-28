@@ -666,3 +666,92 @@ func TestMetalFusedPackedScratchAndChunkedPrefill(t *testing.T) {
 		}
 	}
 }
+
+func TestMetalChunkedPrefillParity(t *testing.T) {
+	var dir = t.TempDir()
+	var config, _ = makeQuantCompatibleHFCheckpoint(t, dir, true, safetensors.F32)
+	var tokens = []int64{1, 4, 7, 2, 11}
+	for _, dtype := range []gpu.DType{gpu.Float32, gpu.Q4_0, gpu.Q8_0} {
+		t.Run(dtype.String(), func(t *testing.T) {
+			var decoder, _, err = LoadHFModelMetalAttentionWithOptions(t.Context(), dir, config.MaxContext, MetalOptions{
+				WeightDType:  dtype,
+				KVCacheDType: gpu.Float32,
+			})
+			if errors.Is(err, gpu.ErrUnavailable) {
+				t.Skip(err)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer decoder.Close()
+
+			var wantLogits *tensor.Tensor
+			if wantLogits, err = decoder.Forward(tokens); err != nil {
+				t.Fatal(err)
+			}
+			var want = tensorValues(t, wantLogits)[(len(tokens)-1)*int(config.VocabSize):]
+
+			var session *Session
+			if session, err = decoder.NewSession(int64(len(tokens))); err != nil {
+				t.Fatal(err)
+			}
+			defer session.Close()
+
+			var packed, unpacked = decoder.metalScratchLayout()
+			var state = session.metal
+			decoder.metal.mu.RLock()
+			state.mu.Lock()
+			var finalStart int
+			finalStart, err = session.runMetalPrefillChunksLocked(t.Context(), tokens, 2, packed, unpacked)
+			if err != nil {
+				state.mu.Unlock()
+				decoder.metal.mu.RUnlock()
+				t.Fatal(err)
+			}
+			if finalStart != 4 {
+				state.mu.Unlock()
+				decoder.metal.mu.RUnlock()
+				t.Fatalf("finalStart = %d, want 4", finalStart)
+			}
+			var tail = tokens[finalStart:]
+			var scratch *metalAttentionScratch
+			scratch, err = state.acquireScratch(decoder.metal.device, decoder.config, int64(len(tail)), 1, packed, unpacked)
+			if err != nil {
+				state.mu.Unlock()
+				decoder.metal.mu.RUnlock()
+				t.Fatal(err)
+			}
+			var updates = state.updates[:len(state.caches)]
+			clear(updates)
+			var got []float32
+			got, err = decoder.metalLogitsInto(t.Context(), tail, int64(finalStart), state.caches, updates, scratch, true, nil)
+			if err != nil {
+				discardMetalAppends(updates)
+				state.mu.Unlock()
+				decoder.metal.mu.RUnlock()
+				t.Fatal(err)
+			}
+			for _, u := range updates {
+				if err = u.Publish(); err != nil {
+					discardMetalAppends(updates)
+					state.mu.Unlock()
+					decoder.metal.mu.RUnlock()
+					t.Fatal(err)
+				}
+			}
+			discardMetalAppends(updates)
+			clear(updates)
+			state.position = int64(len(tokens))
+			state.mu.Unlock()
+			decoder.metal.mu.RUnlock()
+
+			var maxDiff float64
+			for i := range got {
+				maxDiff = max(maxDiff, math.Abs(float64(got[i])-float64(want[i])))
+			}
+			if maxDiff > 1e-4 {
+				t.Fatalf("%s: chunked prefill (chunk=2, skipLogits) vs forward max diff = %g, want <= 1e-4", dtype, maxDiff)
+			}
+		})
+	}
+}

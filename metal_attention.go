@@ -192,6 +192,10 @@ func (d *Decoder) metalLogitsInto(ctx context.Context, tokens []int64, position 
 }
 
 func (d *Decoder) runMetalScope(ctx context.Context, scratch *metalAttentionScratch, tokens []int64, position int64, caches []*gpu.KVCache, updates []*gpu.KVAppend) (err error) {
+	return d.runMetalScopeLogits(ctx, scratch, tokens, position, caches, updates, true)
+}
+
+func (d *Decoder) runMetalScopeLogits(ctx context.Context, scratch *metalAttentionScratch, tokens []int64, position int64, caches []*gpu.KVCache, updates []*gpu.KVAppend, emitLogits bool) (err error) {
 	var scope *gpu.Scope
 	if scope, err = d.metal.device.NewScope(); err != nil {
 		return err
@@ -214,18 +218,20 @@ func (d *Decoder) runMetalScope(ctx context.Context, scratch *metalAttentionScra
 			return fmt.Errorf("llama: layer %d: %w", index, err)
 		}
 	}
-	if err = scope.RMSNorm(scratch.hidden, d.metalNorm, scratch.normalized, d.config.NormEpsilon); err != nil {
-		return fmt.Errorf("llama: final norm: %w", err)
-	}
-	var hidden = scratch.normalized
-	if scratch.last != nil {
-		if err = scope.SliceAxis(hidden, scratch.last, 0, len(tokens)-1, 1); err != nil {
-			return fmt.Errorf("llama: final prompt row: %w", err)
+	if emitLogits {
+		if err = scope.RMSNorm(scratch.hidden, d.metalNorm, scratch.normalized, d.config.NormEpsilon); err != nil {
+			return fmt.Errorf("llama: final norm: %w", err)
 		}
-		hidden = scratch.last
-	}
-	if err = scope.MatMulRightTranspose(hidden, d.metalOutput, scratch.logits); err != nil {
-		return fmt.Errorf("llama: Metal classifier: %w", err)
+		var hidden = scratch.normalized
+		if scratch.last != nil {
+			if err = scope.SliceAxis(hidden, scratch.last, 0, len(tokens)-1, 1); err != nil {
+				return fmt.Errorf("llama: final prompt row: %w", err)
+			}
+			hidden = scratch.last
+		}
+		if err = scope.MatMulRightTranspose(hidden, d.metalOutput, scratch.logits); err != nil {
+			return fmt.Errorf("llama: Metal classifier: %w", err)
+		}
 	}
 	if err = scope.Submit(ctx); err != nil {
 		return err
