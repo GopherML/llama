@@ -129,14 +129,10 @@ type metalFFNActivations struct {
 
 func (s metalFFNActivations) encode(scope *gpu.Scope, input *gpu.Tensor, weights metalFFNWeights) (err error) {
 	if weights.gateUp != nil {
-		var ffnDim = int(s.gate.Shape()[1])
 		if err = scope.MatMulRightTranspose(input, weights.gateUp, s.gateUp); err != nil {
 			return err
 		}
-		if err = scope.SliceAxis(s.gateUp, s.gate, 1, 0, 1); err != nil {
-			return err
-		}
-		if err = scope.SliceAxis(s.gateUp, s.up, 1, ffnDim, 1); err != nil {
+		if err = scope.SwiGLUSplit(s.gateUp, s.activated); err != nil {
 			return err
 		}
 	} else {
@@ -146,9 +142,9 @@ func (s metalFFNActivations) encode(scope *gpu.Scope, input *gpu.Tensor, weights
 		if err = scope.MatMulRightTranspose(input, weights.up, s.up); err != nil {
 			return err
 		}
-	}
-	if err = scope.SwiGLU(s.gate, s.up, s.activated); err != nil {
-		return err
+		if err = scope.SwiGLU(s.gate, s.up, s.activated); err != nil {
+			return err
+		}
 	}
 	return scope.MatMulRightTranspose(s.activated, weights.down, s.output)
 }

@@ -75,12 +75,12 @@ type metalSession struct {
 	logitsBuf        []float32
 }
 
-func (s *metalSession) acquireScratch(device *gpu.Device, config Config, rows, logitRows int64, packed bool) (*metalAttentionScratch, error) {
+func (s *metalSession) acquireScratch(device *gpu.Device, config Config, rows, logitRows int64, packed, unpacked bool) (*metalAttentionScratch, error) {
 	if rows == 1 && logitRows == 1 {
 		if s.decodeScratch != nil {
 			return s.decodeScratch, nil
 		}
-		scratch, err := newMetalAttentionScratch(device, config, 1, 1, packed)
+		scratch, err := newMetalAttentionScratch(device, config, 1, 1, packed, unpacked)
 		if err != nil {
 			return nil, err
 		}
@@ -91,7 +91,7 @@ func (s *metalSession) acquireScratch(device *gpu.Device, config Config, rows, l
 		return s.prefillScratch, nil
 	}
 	s.closePrefillScratch()
-	scratch, err := newMetalAttentionScratch(device, config, rows, logitRows, packed)
+	scratch, err := newMetalAttentionScratch(device, config, rows, logitRows, packed, unpacked)
 	if err != nil {
 		return nil, err
 	}
@@ -175,10 +175,11 @@ func (s *Session) runMetalStepInto(ctx context.Context, tokens []int64, prefill 
 	}
 
 	var (
-		rows    = int64(len(tokens))
-		scratch *metalAttentionScratch
+		rows             = int64(len(tokens))
+		packed, unpacked = d.metalScratchLayout()
+		scratch          *metalAttentionScratch
 	)
-	if scratch, err = state.acquireScratch(d.metal.device, d.config, rows, 1, d.metal.packQuantized()); err != nil {
+	if scratch, err = state.acquireScratch(d.metal.device, d.config, rows, 1, packed, unpacked); err != nil {
 		return nil, fmt.Errorf("llama: allocate Metal attention scratch: %w", err)
 	}
 	if cap(state.updates) < len(state.caches) {
@@ -237,10 +238,11 @@ func (s *Session) runMetalStepGreedy(ctx context.Context, tokens []int64, prefil
 	}
 
 	var (
-		rows    = int64(len(tokens))
-		scratch *metalAttentionScratch
+		rows             = int64(len(tokens))
+		packed, unpacked = d.metalScratchLayout()
+		scratch          *metalAttentionScratch
 	)
-	if scratch, err = state.acquireScratch(d.metal.device, d.config, rows, 1, d.metal.packQuantized()); err != nil {
+	if scratch, err = state.acquireScratch(d.metal.device, d.config, rows, 1, packed, unpacked); err != nil {
 		return 0, fmt.Errorf("llama: allocate Metal attention scratch: %w", err)
 	}
 	if cap(state.updates) < len(state.caches) {
