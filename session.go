@@ -265,22 +265,6 @@ func validateSessionLogits(ctx context.Context, values []float32, next int64) (e
 	return ctx.Err()
 }
 
-func greedySessionLogits(ctx context.Context, values []float32, next int64) (int64, error) {
-	best := 0
-	for id, value := range values {
-		if !finite(float64(value)) {
-			return 0, fmt.Errorf("llama: nonfinite logit at position %d for ID %d", next-1, id)
-		}
-		if value > values[best] {
-			best = id
-		}
-	}
-	if err := ctx.Err(); err != nil {
-		return 0, err
-	}
-	return int64(best), nil
-}
-
 // attendCached computes one query row. The length of scores is the populated
 // position count, including the staged current row. Scratch is reused across
 // heads and layers, and K/V are read directly in their stored layout.

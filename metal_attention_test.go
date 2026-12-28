@@ -457,3 +457,58 @@ func TestMetalSessionScratchReuse(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestMetalGreedyArgMaxMatchesFullLogits(t *testing.T) {
+	var dir = t.TempDir()
+	var config, _, entries = makeHFCheckpointFixture(t, dir, true)
+	writeHFFixtureTensors(t, dir, safetensors.F32, entries)
+	var decoder = loadTestMetalAttention(t, dir, config.MaxContext)
+
+	var prompt = []int64{1, 10, 4}
+	const maxNew = 4
+	var gotCached, err = decoder.GenerateGreedyCached(prompt, maxNew)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wantFull []int64
+	if wantFull, err = decoder.GenerateGreedy(prompt, maxNew); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(gotCached, wantFull) {
+		t.Fatalf("GenerateGreedyCached (GPU ArgMax) = %v, want %v (full logits)", gotCached, wantFull)
+	}
+
+	// Also verify direct Session.Prefill/Decode logits argmax agrees with
+	// runMetalStepGreedy token-for-token.
+	var fullSession = newTestMetalAttentionSession(t, decoder, int64(len(prompt))+maxNew-1)
+	var greedySession = newTestMetalAttentionSession(t, decoder, int64(len(prompt))+maxNew-1)
+	var row []float32
+	if row, err = fullSession.Prefill(prompt); err != nil {
+		t.Fatal(err)
+	}
+	var wantID, gotID int64
+	if wantID, err = greedyToken(row); err != nil {
+		t.Fatal(err)
+	}
+	if gotID, err = greedySession.runMetalStepGreedy(t.Context(), prompt, true); err != nil {
+		t.Fatal(err)
+	}
+	if gotID != wantID {
+		t.Fatalf("prefill GPU ArgMax = %d, full-logits argmax = %d", gotID, wantID)
+	}
+	for step := 1; step < maxNew; step++ {
+		if row, err = fullSession.Decode(wantID); err != nil {
+			t.Fatal(err)
+		}
+		if wantID, err = greedyToken(row); err != nil {
+			t.Fatal(err)
+		}
+		var tok = [1]int64{gotID}
+		if gotID, err = greedySession.runMetalStepGreedy(t.Context(), tok[:], false); err != nil {
+			t.Fatal(err)
+		}
+		if gotID != wantID {
+			t.Fatalf("decode step %d GPU ArgMax = %d, full-logits argmax = %d", step, gotID, wantID)
+		}
+	}
+}

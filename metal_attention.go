@@ -30,12 +30,17 @@ func newMetalAttentionScratch(device *gpu.Device, config Config, rows, logitRows
 		{&scratch.rotatedQ, hidden},
 		{&scratch.attended, hidden},
 		{&scratch.projected, hidden},
-		{&scratch.residual, hidden},
 		{&scratch.ffn.activated, wide},
 		{&scratch.ffn.output, hidden},
 		{&scratch.logits, []int64{logitRows, config.VocabSize}},
 	} {
 		if *item.dst, err = device.NewFloat32(item.shape); err != nil {
+			scratch.close()
+			return nil, err
+		}
+	}
+	if logitRows == 1 {
+		if scratch.argMax, err = device.NewInt32([]int64{1}); err != nil {
 			scratch.close()
 			return nil, err
 		}
@@ -83,16 +88,15 @@ type metalAttentionScratch struct {
 	hidden, normalized               *gpu.Tensor
 	q, k, v, qkv, rotatedQ, rotatedK *gpu.Tensor
 	attended, projected              *gpu.Tensor
-	residual                         *gpu.Tensor
-	last, logits                     *gpu.Tensor
+	last, logits, argMax             *gpu.Tensor
 	ffn                              metalFFNActivations
 }
 
 func (s *metalAttentionScratch) close() {
 	for _, value := range [...]*gpu.Tensor{
 		s.hidden, s.normalized, s.q, s.k, s.v, s.qkv, s.rotatedQ, s.rotatedK,
-		s.attended, s.projected, s.residual, s.ffn.gate, s.ffn.up, s.ffn.gateUp, s.ffn.activated, s.ffn.output,
-		s.last, s.logits,
+		s.attended, s.projected, s.ffn.gate, s.ffn.up, s.ffn.gateUp, s.ffn.activated, s.ffn.output,
+		s.last, s.logits, s.argMax,
 	} {
 		_ = value.Close()
 	}
@@ -192,10 +196,10 @@ func (d *Decoder) metalLogitsInto(ctx context.Context, tokens []int64, position 
 }
 
 func (d *Decoder) runMetalScope(ctx context.Context, scratch *metalAttentionScratch, tokens []int64, position int64, caches []*gpu.KVCache, updates []*gpu.KVAppend) (err error) {
-	return d.runMetalScopeLogits(ctx, scratch, tokens, position, caches, updates, true)
+	return d.runMetalScopeLogits(ctx, scratch, tokens, position, caches, updates, true, false)
 }
 
-func (d *Decoder) runMetalScopeLogits(ctx context.Context, scratch *metalAttentionScratch, tokens []int64, position int64, caches []*gpu.KVCache, updates []*gpu.KVAppend, emitLogits bool) (err error) {
+func (d *Decoder) runMetalScopeLogits(ctx context.Context, scratch *metalAttentionScratch, tokens []int64, position int64, caches []*gpu.KVCache, updates []*gpu.KVAppend, emitLogits, emitArgMax bool) (err error) {
 	var scope *gpu.Scope
 	if scope, err = d.metal.device.NewScope(); err != nil {
 		return err
@@ -210,18 +214,32 @@ func (d *Decoder) runMetalScopeLogits(ctx context.Context, scratch *metalAttenti
 	if err = scope.GatherRows(d.metalEmbedding, tokens, scratch.hidden); err != nil {
 		return fmt.Errorf("llama: Metal embedding: %w", err)
 	}
-	for index, block := range d.blocks {
-		if err = ctx.Err(); err != nil {
-			return err
+	if len(d.blocks) > 0 {
+		// Layer 0 pre-attention norm has no prior residual add.
+		if err = scope.RMSNorm(scratch.hidden, d.blocks[0].metalAttention.attentionNorm, scratch.normalized, d.config.NormEpsilon); err != nil {
+			return fmt.Errorf("llama: layer 0: %w", err)
 		}
-		if updates[index], err = d.encodeMetalBlock(scope, scratch, block, caches[index], position); err != nil {
-			return fmt.Errorf("llama: layer %d: %w", index, err)
+		for index, block := range d.blocks {
+			if err = ctx.Err(); err != nil {
+				return err
+			}
+			var nextNorm *gpu.Tensor
+			switch {
+			case index+1 < len(d.blocks):
+				nextNorm = d.blocks[index+1].metalAttention.attentionNorm
+			case emitLogits:
+				nextNorm = d.metalNorm
+			}
+			if updates[index], err = d.encodeMetalBlock(scope, scratch, block, caches[index], position, nextNorm); err != nil {
+				return fmt.Errorf("llama: layer %d: %w", index, err)
+			}
 		}
-	}
-	if emitLogits {
+	} else if emitLogits {
 		if err = scope.RMSNorm(scratch.hidden, d.metalNorm, scratch.normalized, d.config.NormEpsilon); err != nil {
 			return fmt.Errorf("llama: final norm: %w", err)
 		}
+	}
+	if emitLogits {
 		var hidden = scratch.normalized
 		if scratch.last != nil {
 			if err = scope.SliceAxis(hidden, scratch.last, 0, len(tokens)-1, 1); err != nil {
@@ -232,6 +250,11 @@ func (d *Decoder) runMetalScopeLogits(ctx context.Context, scratch *metalAttenti
 		if err = scope.MatMulRightTranspose(hidden, d.metalOutput, scratch.logits); err != nil {
 			return fmt.Errorf("llama: Metal classifier: %w", err)
 		}
+		if emitArgMax {
+			if err = scope.ArgMax(scratch.logits, scratch.argMax); err != nil {
+				return fmt.Errorf("llama: Metal argmax: %w", err)
+			}
+		}
 	}
 	if err = scope.Submit(ctx); err != nil {
 		return err
@@ -239,16 +262,13 @@ func (d *Decoder) runMetalScopeLogits(ctx context.Context, scratch *metalAttenti
 	return scope.Wait(ctx)
 }
 
-func (d *Decoder) encodeMetalBlock(scope *gpu.Scope, s *metalAttentionScratch, block blockWeights, cache *gpu.KVCache, position int64) (update *gpu.KVAppend, err error) {
+func (d *Decoder) encodeMetalBlock(scope *gpu.Scope, s *metalAttentionScratch, block blockWeights, cache *gpu.KVCache, position int64, nextNorm *gpu.Tensor) (update *gpu.KVAppend, err error) {
 	var (
 		w         = block.metalAttention
 		m         = d.metal
 		epsilon   = d.config.NormEpsilon
 		headWidth = d.config.Dim / d.config.Heads
 	)
-	if err = scope.RMSNorm(s.hidden, w.attentionNorm, s.normalized, epsilon); err != nil {
-		return nil, err
-	}
 	if w.qkv != nil {
 		if err = scope.MatMulRightTranspose(s.normalized, w.qkv, s.qkv); err != nil {
 			return nil, err
@@ -282,16 +302,20 @@ func (d *Decoder) encodeMetalBlock(scope *gpu.Scope, s *metalAttentionScratch, b
 	if err = scope.MatMulRightTranspose(s.attended, w.o, s.projected); err != nil {
 		return update, err
 	}
-	if err = scope.Add(s.hidden, s.projected, s.residual); err != nil {
-		return update, err
-	}
-	if err = scope.RMSNorm(s.residual, w.ffnNorm, s.normalized, epsilon); err != nil {
+	// Fuse post-attention residual add with this layer's FFN RMSNorm, updating
+	// s.hidden in place as the residual for the FFN branch.
+	if err = scope.AddRMSNorm(s.hidden, s.normalized, s.hidden, s.projected, w.ffnNorm, epsilon); err != nil {
 		return update, err
 	}
 	if err = s.ffn.encode(scope, s.normalized, block.metal); err != nil {
 		return update, err
 	}
-	return update, scope.Add(s.residual, s.ffn.output, s.hidden)
+	if nextNorm == nil {
+		return update, nil
+	}
+	// Fuse post-FFN residual add with the next layer's pre-attention RMSNorm
+	// (or the final output RMSNorm for the last layer).
+	return update, scope.AddRMSNorm(s.hidden, s.normalized, s.hidden, s.ffn.output, nextNorm, epsilon)
 }
 
 func discardMetalAppends(updates []*gpu.KVAppend) {
