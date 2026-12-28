@@ -539,6 +539,7 @@ func BenchmarkMetalLlama32ScaleChunkedPrefill(b *testing.B) {
 							b.Fatal(err)
 						}
 						b.Cleanup(func() { _ = session.Close() })
+						dst := make([]float32, decoder.config.VocabSize)
 
 						runOnce := func() error {
 							session.Reset()
@@ -564,7 +565,6 @@ func BenchmarkMetalLlama32ScaleChunkedPrefill(b *testing.B) {
 							}
 							updates := state.updates[:len(state.caches)]
 							clear(updates)
-							dst := state.ensureLogitsBuf(decoder.config.VocabSize)
 							if _, sErr = decoder.metalLogitsInto(b.Context(), tail, int64(finalStart), state.caches, updates, scratch, true, dst); sErr != nil {
 								discardMetalAppends(updates)
 								clear(updates)

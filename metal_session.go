@@ -72,7 +72,6 @@ type metalSession struct {
 	prefillRows      int64
 	prefillLogitRows int64
 	updates          []*gpu.KVAppend
-	logitsBuf        []float32
 }
 
 func (s *metalSession) acquireScratch(device *gpu.Device, config Config, rows, logitRows int64, packed, unpacked bool) (*metalAttentionScratch, error) {
@@ -139,16 +138,6 @@ func (s *metalSession) reset() {
 	s.position = 0
 }
 
-func (s *metalSession) ensureLogitsBuf(vocabSize int64) []float32 {
-	want := int(vocabSize)
-	if cap(s.logitsBuf) < want {
-		s.logitsBuf = make([]float32, want)
-	} else {
-		s.logitsBuf = s.logitsBuf[:want]
-	}
-	return s.logitsBuf
-}
-
 func (s *Session) runMetalStep(ctx context.Context, tokens []int64, prefill bool) (out []float32, err error) {
 	return s.runMetalStepInto(ctx, tokens, prefill, nil)
 }
@@ -172,7 +161,7 @@ func (s *Session) runMetalPrefillChunksLocked(ctx context.Context, tokens []int6
 			return 0, fmt.Errorf("llama: allocate Metal attention scratch: %w", sErr)
 		}
 		clear(updates)
-		if err = d.runMetalScopeLogits(ctx, scratch, chunk, int64(start), state.caches, updates, false); err != nil {
+		if err = d.runMetalScopeLogits(ctx, scratch, chunk, int64(start), state.caches, updates, false, false); err != nil {
 			discardMetalAppends(updates)
 			clear(updates)
 			state.closeScratch()
@@ -264,8 +253,8 @@ func (s *Session) runMetalStepInto(ctx context.Context, tokens []int64, prefill 
 	return out, nil
 }
 
-// runMetalStepGreedy runs a Metal prefill or decode step reusing state.logitsBuf
-// and validating finiteness + selecting the greedy argmax in a single host pass.
+// runMetalStepGreedy runs a Metal prefill or decode step with in-scope GPU
+// ArgMax, downloading only the 4-byte winning token ID.
 func (s *Session) runMetalStepGreedy(ctx context.Context, tokens []int64, prefill bool) (nextID int64, err error) {
 	var d, state = s.decoder, s.metal
 	d.metal.mu.RLock()
@@ -318,17 +307,25 @@ func (s *Session) runMetalStepGreedy(ctx context.Context, tokens []int64, prefil
 		discardMetalAppends(updates)
 		clear(updates)
 	}()
-	var dst = state.ensureLogitsBuf(d.config.VocabSize)
-	var out []float32
-	if out, err = d.metalLogitsInto(ctx, stepTokens, pos, state.caches, updates, scratch, true, dst); err != nil {
+	if err = d.runMetalScopeLogits(ctx, scratch, stepTokens, pos, state.caches, updates, true, true); err != nil {
 		state.closeScratch()
 		return 0, err
+	}
+	var tokenBuf [1]int32
+	if err = scratch.argMax.DownloadInt32Into(tokenBuf[:]); err != nil {
+		state.closeScratch()
+		return 0, fmt.Errorf("llama: download Metal argmax: %w", err)
+	}
+	if err = ctx.Err(); err != nil {
+		state.closeScratch()
+		return 0, err
+	}
+	nextID = int64(tokenBuf[0])
+	if nextID < 0 || nextID >= d.config.VocabSize {
+		state.closeScratch()
+		return 0, fmt.Errorf("llama: Metal argmax returned out-of-range token ID %d for vocab size %d", nextID, d.config.VocabSize)
 	}
 	var next = pos + rows
-	if nextID, err = greedySessionLogits(ctx, out, next); err != nil {
-		state.closeScratch()
-		return 0, err
-	}
 
 	for layer, update := range updates {
 		if err = update.Publish(); err != nil {
