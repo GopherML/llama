@@ -300,3 +300,30 @@ func TestSessionsShareDecoderConcurrently(t *testing.T) {
 		})
 	}
 }
+
+func TestPrefillChunkEnd(t *testing.T) {
+	tests := []struct {
+		name     string
+		start    int
+		total    int
+		maxChunk int
+		want     int
+	}{
+		{"disabled_zero", 0, 1024, 0, 1024},
+		{"disabled_negative", 0, 1024, -1, 1024},
+		{"smaller_than_chunk", 0, 256, 512, 256},
+		{"exact_chunk", 0, 512, 512, 512},
+		{"first_of_two", 0, 1024, 512, 512},
+		{"second_of_two", 512, 1024, 512, 1024},
+		{"remainder_mid", 256, 600, 256, 512},
+		{"remainder_tail", 512, 600, 256, 600},
+		{"past_end", 600, 600, 256, 600},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := prefillChunkEnd(tc.start, tc.total, tc.maxChunk); got != tc.want {
+				t.Fatalf("prefillChunkEnd(%d, %d, %d) = %d, want %d", tc.start, tc.total, tc.maxChunk, got, tc.want)
+			}
+		})
+	}
+}

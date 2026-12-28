@@ -196,6 +196,21 @@ func (s *Session) validatePrefill(tokens []int64, position int64) (err error) {
 	return s.decoder.validatePrefix(tokens)
 }
 
+const defaultMetalPrefillChunkSize = 512
+
+// prefillChunkEnd returns the exclusive end index of the next prefill chunk
+// starting at start, capping each chunk at maxChunk tokens (or total when
+// maxChunk <= 0).
+func prefillChunkEnd(start, total, maxChunk int) int {
+	if start >= total {
+		return total
+	}
+	if maxChunk <= 0 || total-start <= maxChunk {
+		return total
+	}
+	return start + maxChunk
+}
+
 func (s *Session) validateDecode(token, position int64) (err error) {
 	if position == 0 {
 		return fmt.Errorf("llama: decode requires a prefilled session")

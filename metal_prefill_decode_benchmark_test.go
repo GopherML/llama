@@ -494,3 +494,118 @@ func BenchmarkMetalLlama32ScaleKVCacheDType(b *testing.B) {
 		})
 	}
 }
+
+func scratchBytesForRows(config Config, rows int64, packed bool) uint64 {
+	kvDim := config.KVHeads * (config.Dim / config.Heads)
+	perRow := 7*config.Dim + config.FFNDim
+	if packed {
+		perRow += (config.Dim + 2*kvDim) + 2*config.FFNDim
+	} else {
+		perRow += config.Dim + 3*kvDim + 2*config.FFNDim
+	}
+	total := uint64(rows*perRow + config.VocabSize)
+	if rows > 1 {
+		total += uint64(config.Dim)
+	}
+	return total * 4
+}
+
+// BenchmarkMetalLlama32ScaleChunkedPrefill compares single-pass vs chunked
+// prefill scheduling at prompt lengths >= 1024 (p1024, p2048) with chunk sizes
+// 256 and 512, reporting ms/op, prefill-tok/s, and approximate scratch MB.
+func BenchmarkMetalLlama32ScaleChunkedPrefill(b *testing.B) {
+	dtypes := []gpu.DType{gpu.Q4_0, gpu.Q4_1, gpu.Q8_0, gpu.Float16}
+	promptLens := []int{1024, 2048}
+	chunkSizes := []int{0, 512, 256} // 0 = single-pass
+	for _, dtype := range dtypes {
+		b.Run(dtype.String(), func(b *testing.B) {
+			decoder, _ := makeSyntheticScaleDecoder(b, llama32_1BScaleConfig, MetalOptions{
+				WeightDType:  dtype,
+				KVCacheDType: gpu.Float32,
+			})
+			packed, unpacked := decoder.metalScratchLayout()
+			for _, promptLen := range promptLens {
+				tokens := makePromptTokens(promptLen, llama32_1BScaleConfig.VocabSize)
+				for _, chunkSize := range chunkSizes {
+					name := fmt.Sprintf("p%d/single", promptLen)
+					effectiveChunk := promptLen
+					if chunkSize > 0 {
+						name = fmt.Sprintf("p%d/chunk%d", promptLen, chunkSize)
+						effectiveChunk = chunkSize
+					}
+					b.Run(name, func(b *testing.B) {
+						session, err := decoder.NewSession(int64(promptLen))
+						if err != nil {
+							b.Fatal(err)
+						}
+						b.Cleanup(func() { _ = session.Close() })
+
+						runOnce := func() error {
+							session.Reset()
+							state := session.metal
+							decoder.metal.mu.RLock()
+							defer decoder.metal.mu.RUnlock()
+							state.mu.Lock()
+							defer state.mu.Unlock()
+							finalStart := 0
+							if chunkSize > 0 {
+								var cErr error
+								if finalStart, cErr = session.runMetalPrefillChunksLocked(b.Context(), tokens, effectiveChunk, packed, unpacked); cErr != nil {
+									return cErr
+								}
+							}
+							tail := tokens[finalStart:]
+							scratch, sErr := state.acquireScratch(decoder.metal.device, decoder.config, int64(len(tail)), 1, packed, unpacked)
+							if sErr != nil {
+								return sErr
+							}
+							if cap(state.updates) < len(state.caches) {
+								state.updates = make([]*gpu.KVAppend, len(state.caches))
+							}
+							updates := state.updates[:len(state.caches)]
+							clear(updates)
+							dst := state.ensureLogitsBuf(decoder.config.VocabSize)
+							if _, sErr = decoder.metalLogitsInto(b.Context(), tail, int64(finalStart), state.caches, updates, scratch, true, dst); sErr != nil {
+								discardMetalAppends(updates)
+								clear(updates)
+								return sErr
+							}
+							for _, u := range updates {
+								if sErr = u.Publish(); sErr != nil {
+									discardMetalAppends(updates)
+									clear(updates)
+									return sErr
+								}
+							}
+							discardMetalAppends(updates)
+							clear(updates)
+							state.position = int64(len(tokens))
+							return nil
+						}
+
+						if err = runOnce(); err != nil {
+							b.Fatal(err)
+						}
+
+						scratchMB := float64(scratchBytesForRows(llama32_1BScaleConfig, int64(effectiveChunk), packed)) / 1e6
+						b.ReportAllocs()
+						var elapsed time.Duration
+						b.ResetTimer()
+						for b.Loop() {
+							start := time.Now()
+							if err = runOnce(); err != nil {
+								b.Fatal(err)
+							}
+							elapsed += time.Since(start)
+						}
+						b.StopTimer()
+						sec := elapsed.Seconds()
+						b.ReportMetric(1000*sec/float64(b.N), "ms/op")
+						b.ReportMetric(float64(promptLen*b.N)/sec, "prefill-tok/s")
+						b.ReportMetric(scratchMB, "scratch-MB")
+					})
+				}
+			}
+		})
+	}
+}
